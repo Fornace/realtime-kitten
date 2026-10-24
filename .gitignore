@@ -1,5 +1,12 @@
 build/
-models/*.bin
-models/*.manifest
-models/*.pt
+models/
+*.o
+*.air
+*.metallib
+*.dylib
+*.a
+src/lm/test_lm
+src/lm/tok_check
+src/lm/__pycache__/
 __pycache__/
+.DS_Store

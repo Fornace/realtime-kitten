@@ -109,6 +109,9 @@ class TernaryLM {
   // For multi-chunk text: prefill an explicit token list (already tokenized).
   void prefill_ids(const std::vector<int32_t>& segment);
 
+  // Samples the very first audio token from the already-computed prefill logits (~0.08 ms),
+  // deferring its 28-layer forward pass to the start of the next generate() batch.
+  int32_t sample_first_token();
   // GPU-sampled decode; returns the tokens drawn (stops early on <speech_end>/<stop>).
   std::vector<int32_t> generate(int max_new_tokens);
   // Teacher forcing (parity runs): embeds `token`, runs one step, samples nothing.

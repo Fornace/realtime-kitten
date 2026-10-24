@@ -620,6 +620,7 @@ struct TernaryLM::Impl {
   uint32_t tokbuf_capacity = 64;
 
   bool loaded = false;
+  bool pending_forward = false;
   uint64_t commit_value = 0;
 
   // -- helpers -------------------------------------------------------------
@@ -1544,19 +1545,25 @@ std::vector<int32_t> TernaryLM::Impl::generate_impl(int max_new_tokens, bool sto
   uint32_t* st = static_cast<uint32_t*>([statebuf contents]);
 
   while (produced < max_new_tokens) {
-    const int n = std::min(batch_max, max_new_tokens - produced);
+    const int n = std::min(batch_max - (pending_forward ? 1 : 0), max_new_tokens - produced);
     if (n <= 0) break;
+    const int total_fwd = n + (pending_forward ? 1 : 0);
     uint32_t* pre = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>([stepbuf contents]) +
                                                dec_step_region);
     pre[kStepIndex] = 0;
-    for (int i = 0; i < n; ++i) {
+    for (int i = 0; i < total_fwd; ++i) {
       pre[kStepPos + i] = uint32_t(position + i);
       pre[kStepCols + i] = 1;
       pre[kStepCount + i] = 1;
       pre[kStepSpeaker + i] = 0;
     }
+    const uint32_t gen_before = st[kStateGen];
     const double t0 = now_ms();
     begin_commands();
+    if (pending_forward) {
+      encode_forward_decode();
+      encode_spec(dec_step_spec);
+    }
     for (int i = 0; i < n; ++i) {
       encode_spec(dec_prep_spec);
       encode_spec(dec_draw_spec);
@@ -1564,14 +1571,18 @@ std::vector<int32_t> TernaryLM::Impl::generate_impl(int max_new_tokens, bool sto
       encode_spec(dec_step_spec);
     }
     sync();
+    if (pending_forward) {
+      position += 1;
+      pending_forward = false;
+    }
     const double elapsed = now_ms() - t0;
     decode_ms += elapsed;
     decode_steps += n;
     position += n;
     produced += n;
     for (int i = 0; i < n; ++i) {
-      int index = decode_steps - n + i;
-      if (index < 4096) out_tokens_cache.push_back(int32_t(tokens[1 + index]));
+      uint32_t index = gen_before + uint32_t(i);
+      if (index < 4096u) out_tokens_cache.push_back(int32_t(tokens[1u + index]));
     }
     if (stop_on_end && st[kStateStop]) break;
   }
@@ -1679,6 +1690,7 @@ void TernaryLM::prefill_ids(const std::vector<int32_t>& segment) {
 }
 
 void TernaryLM::reset_decode() {
+  impl_->pending_forward = false;
   uint32_t* st = static_cast<uint32_t*>([impl_->statebuf contents]);
   std::memset(st, 0, 80 * sizeof(uint32_t));
   const int32_t last = impl_->segment.empty() ? int32_t(kSpeechStart) : impl_->segment.back();
@@ -1696,6 +1708,19 @@ void TernaryLM::reset_decode() {
                                                   impl_->act.tokens);
   tokens[0] = uint32_t(last);
   impl_->prepare_sampling_uniforms();
+}
+
+int32_t TernaryLM::sample_first_token() {
+  if (!impl_->prefilled) throw std::runtime_error("prefill a segment before decoding");
+  impl_->prepare_sampling_uniforms();
+  uint32_t* tokens = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>([impl_->actbuf contents]) +
+                                                 impl_->act.tokens);
+  impl_->begin_commands();
+  impl_->encode_spec(impl_->dec_prep_spec);
+  impl_->encode_spec(impl_->dec_draw_spec);
+  impl_->sync();
+  impl_->pending_forward = true;
+  return int32_t(tokens[1]);
 }
 
 std::vector<int32_t> TernaryLM::generate(int max_new_tokens) {
