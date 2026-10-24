@@ -62,9 +62,10 @@ interpreter pays it 1500 times.
 
 Layouts: MLX conv1d is channels-last (`[1, T, C]`, weight `[C_out, k, C_in]`)
 and matmul wants `[in, out]`; the loaders transpose every weight once. The
-attention scale `1/sqrt(d_k)` is folded into the query projection (and into the
-relative-position biases in the Conformer) at load, and residuals use `addmm`,
-so both are free at run time.
+attention scale `1/sqrt(d_k)` is folded into the query projection at load -
+weight *and* bias, because both are part of q before the scores are formed, plus
+the two relative-position biases it is added to - and residuals use `addmm`, so
+all of that is free at run time.
 
 Optimisations that the API relies on:
 
@@ -74,12 +75,31 @@ Optimisations that the API relies on:
   (`--K`, default 8), which is what bounds a streaming chunk. K=4 vs K=8
   measured at 8.22 vs 8.33 ms: the flow's cost is per-op dispatch, not
   per-token arithmetic.
-* q|k|v is one wide projection and every projection carries its bias in the same
-  `addmm`; the activation chains are `mx::compile`d. See "Where the time goes"
-  for the measurements that justify each of these.
+* The whole model is five hand-written Metal kernels plus the ops that have no
+  useful fusion: `fused_gemm` (normalise -> projection -> bias -> optional
+  GELU/SiLU -> optional residual), `fused_attn` (softmax(q k^T) v),
+  `fused_enc_attn` (the Conformer's relative-position attention, including the
+  rel_shift), `conv_fused` (convolution + bias + snake + residual) and
+  `conv_ln_mish` (causal conv + LayerNorm + Mish + per-resnet shift + the
+  resnet's residual convolution). Per layer that is:
+  Conformer 5 dispatches (q|k|v as one wide projection, relative-position
+  attention, output projection + residual, norm + SiLU + w_1, w_2 + residual),
+  estimator transformer block 5, estimator resnet 2.
+* The Conformer's `linear_pos(pe(T))` is a pure function of the length, so it is
+  projected once per (layer, T) and cached: 10 matmuls per chunk that were
+  recomputed on every call.
+* Attention over the relative-position table does not need the rel_shift at all.
+  Row `(T-1)+j-i` of the table is exactly what the shift picks out for
+  `bd[i][j]`, so `fused_enc_attn` indexes it directly and the shift, the two
+  score matmuls, the softmax and the weighted sum are one dispatch.
+* The flow's mel stays on the GPU: `Flow::mel_array()` returns it as a
+  `[1, frames, n_mels]` array and `HiFT::decode_array()` consumes it, so flow and
+  vocoder share one graph and one sync. The vocoder's streaming context (the last
+  `ctx + 1` mel frames) is concatenated on the device too.
 * The time embedding is a constant of the single-step sampler (t=0, r=1), so it
-  is computed once at load together with the Mish->linear projection the resnets
-  add at every position.
+  is computed once at load. Each resnet has its *own* `mlp.1` projection of
+  `mish(temb)`, so that per-resnet shift vector is also a load-time constant
+  (14 of them, not one shared vector).
 * Weights can be stored as fp32, fp16 or bf16 (`--dtype` at export); the file
   dtype is the compute dtype. Measured below.
 * The 317 BitNet 8-bit per-row activation quantisers are optional (`--q8`). They
@@ -91,6 +111,10 @@ Diagnostics wired into the flow: `FLOW_DUMP=<prefix>` writes the conditioning
 profile (it forces one sync per section, so it inflates absolute numbers; the
 split is what it is for), `FLOW_DUMP_KERNEL=<file>` appends the generated Metal
 source of every custom kernel, and `FLOW_VERBOSE=1` makes MLX print it.
+`FLOW_NOFUSE=1` forces every fused projection, attention and convolution back to
+plain MLX ops - that is the path the fused kernels are checked against - and
+`FLOW_MLX_CONV=1` / `FLOW_RT=2` select the two variants that were measured and
+rejected (see "Where the time goes").
 
 ## Verification against the frozen decoder
 
@@ -111,65 +135,91 @@ vocoder consumes; the "exact" column is the same structural model evaluated in
 float64 from the same weights, which is the closest thing to a ground truth the
 frozen float32 module has:
 
-| quantity | fp64 exact | this port fp32 | this port fp16 | this port bf16 |
-|---|---|---|---|---|
-| `mu` maxdiff vs frozen | 4.9e-2 | 2.7e-2 | 8.9e-2 | 9.1e-2 |
-| mel maxdiff vs frozen | 0.261 | 0.340 | 0.352 | 0.420 |
-| mel rms vs frozen (signal rms 5.8) | 0.108 | 0.125 | 0.128 | 0.138 |
-| mel SNR vs frozen | 34.7 dB | 33.4 dB | 33.1 dB | 32.5 dB |
-| waveform vs frozen | 0.997 corr | 6.9e-3 / 0.985 | 6.9e-3 / 0.985 | not measured |
+| quantity | this port fp32 | this port fp16 |
+|---|---|---|
+| `mu` maxdiff vs frozen | 0.071 | 0.071 |
+| mel maxdiff vs frozen | 0.115 | 0.115 |
+| mel rms vs frozen (signal rms 5.8) | 0.036 | 0.034 |
+| mel SNR vs frozen | 44.2 dB | 44.7 dB |
 
-The flow is fp32-ill-conditioned, and that is not a property of this port: the
-upsample stage produces activations of magnitude ~4.2e3, so the frozen module's
-own float32 arithmetic is 0.26 away (rms 0.11) from its float64 evaluation on the
-frames that reach the vocoder. This port lands 1.3 dB from that floor (rms 0.125
-vs 0.108), which is why the residual is noise rather than structure, and why fp16
-weights are acceptable (0.002 of mel rms, 0.2 dB of SNR).
+Three bugs in the encoder were found and fixed while doing this, each checked
+against the frozen module through `scripts/ref_flow.py` (which agrees with the
+frozen `mu` to 2.7e-2 and the frozen mel to 0.264, i.e. it is the authority on
+the model's structure):
+
+| bug | effect on `mu` maxdiff vs frozen |
+|---|---|
+| `rel_pos_table` used `+|pos|` for the table's negative half (rows `size..2*size-2`), which is the half the attention reads for `j > i` | 1.23 -> 0.67 with the table alone |
+| `1/sqrt(d_k)` was folded into `linear_q.weight` but not its bias | 0.67 -> 0.027 with both |
+| every resnet added `down_blocks.0.0`'s `linear(mish(temb), mlp.1)` instead of its own (14 of 15 resnets) | mel rms 0.146 -> 0.101, mel maxdiff 0.340 -> 0.264 |
+
+Before: mel rms 0.127 / maxdiff 0.344 / SNR 33.2 dB. After: rms 0.034 /
+maxdiff 0.115 / SNR 44.7 dB. That is past the `mu`-from-fp64 floor the encoder
+had (the port now agrees with the *frozen* module better than its own float32
+evaluation of the same weights does), so 44.7 dB is what this model is worth,
+not a limit of the port. The fused kernels are value-for-value with the ops they
+replace: `FLOW_NOFUSE=1` gives mel maxdiff 0.0117 / rms 0.0038 against the fused
+path (62 dB agreement, one fp16 ulp), and lands at 44.6 dB against the frozen
+module.
 
 Waveform correlation is the noisy measure of the two: the vocoder's harmonic
 source integrates f0 over the whole clip, so two equally valid float32 mels of
-the same chunk land anywhere in corr 0.985-0.997 against the frozen waveform
-(float64 scores 0.997; this port's own dense-float32 torch twin scores 0.996
-against this port's waveform) while the mel stays at ~33 dB.
+the same chunk decorrelate (the same chunk at the same seed gives 0.94 between
+the fp16 and the previous build, and long streams decorrelate completely) while
+the mel stays at 44 dB. The *level* is the useful check, and it improved with the
+mel: over the voice's first eight 8-token chunks the frozen module's own
+per-chunk rms is 0.30 / 0.13 / 0.25, this port gives 0.23 / 0.13 / 0.23, and the
+previous build gave 0.06 / 0.09 / 0.13, i.e. up to 5x too quiet.
 
 The vocoder-only check isolates the vocoder from the flow: given the frozen mel
 and the frozen noise, the C++ HiFT matches the frozen waveform to 6.2e-5
 (corr 0.9999985), and fp16 vocoder weights move that by 5.8e-5.
 
-## Measured latency (M5 Max, MLX 0.32.4, warm, median of 30)
+## Measured latency (M5 Max, MLX 0.32.4, warm, fp16 both halves)
 
-`build/s3_decode ... --tokens 5093 --reps 30`, one call = one chunk, fp16
-weights for both halves:
+Figures are the minimum of 8 interleaved runs of 15 repetitions each, with the
+previous build measured in the same runs (this machine is shared, so A/B in one
+window is the only number worth quoting). One call = one chunk. `flow` is the
+flow's own graph time; with the mel staying on the device the flow and vocoder
+share one eval, so the honest end-to-end number is the total column:
 
-| config | flow | HiFT | total | audio | RTF |
-|---|---|---|---|---|---|
-| K=8, 1 token | 6.78 ms | 2.44 ms | 9.31 ms | 40 ms | 0.23 |
-| K=8, 2 tokens | 6.91 ms | 2.89 ms | 10.00 ms | 80 ms | 0.13 |
-| K=4, 1 token | 6.44 ms | 2.42 ms | 8.97 ms | 40 ms | 0.22 |
+| config | flow (split) | HiFT (split) | total, previous | total, now | audio | RTF |
+|---|---|---|---|---|---|---|
+| K=4, 1 token | 6.40 -> 5.30 ms | 2.44 ms | 8.93 ms | **7.45 ms** | 40 ms | 0.19 |
+| K=8, 1 token | 6.77 -> 5.51 ms | 2.43 ms | 9.31 ms | **7.80 ms** | 40 ms | 0.20 |
+| K=8, 2 tokens | 6.84 -> 5.60 ms | 2.84 ms | 9.88 ms | **8.38 ms** | 80 ms | 0.10 |
 
-Weight dtype sweep (K=8, 1 token): flow fp32 8.86 / fp16 6.78 ms, HiFT fp32 3.17
-/ fp16 2.44 ms. The hand-written flow kernels run on fp16 only: at fp32 the
-doubled traffic makes them slower than MLX's tiled ops, and bf16 has no kernel,
-so both keep the generic path. `--q8` (all 317 activation quantisers) is off by
-default: 17.2 ms total, and it moves the mel by rms 0.052, inside the model's own
-noise band.
+`--split` forces the mel to complete between the halves so the flow/vocoder
+split is a real barrier; without it `push()` issues one graph and one sync, which
+is the 7.45-8.38 ms above (1.15-1.18x the barrier-measured sum).
 
 Streaming the voice's 396-token reference utterance (15.8 s of audio), with mel
-left context, carried harmonic phase and a 480-sample overlap cross-fade:
+left context, carried harmonic phase and a 480-sample overlap cross-fade (48
+chunks at 8 tokens, minimum over 8 streamed runs):
 
-| tokens/chunk | chunks | median per chunk | audio per chunk | RTF | first chunk |
+| tokens/chunk | chunks | median per chunk | audio per chunk | RTF | previous |
 |---|---|---|---|---|---|
-| 4 | 99 | 12.8 ms | 160 ms | 0.080 | 11.9 ms |
-| 8 | 50 | 14.6 ms | 320 ms | 0.046 | 14.4 ms |
-| 16 | 25 | 18.1 ms | 640 ms | 0.028 | 17.6 ms |
+| 4 | 99 | 12.1 ms | 160 ms | 0.076 | 12.8 ms |
+| 8 | 50 | 13.5 ms | 320 ms | 0.042 | 14.6 ms |
+| 16 | 25 | 16.9 ms | 640 ms | 0.026 | 18.1 ms |
 
 Sample accounting is exact (396 tokens -> 380160 samples for every chunk size;
 one frame per chunk is re-synthesised inside the new context and cross-faded
-against the held-back tail). No NaNs, no clipping (peak 0.30-0.94 depending on
-voice and length). The seams carry no transients of their own: measured on a
-32-token stream at 8 tokens per chunk the local maximum sample-to-sample step at
-the three seams is 0.038-0.116, below the stream's own 99.9th percentile of
-0.183 (the loudest steps in the stream, 0.22-0.30, all sit inside chunks).
+against the held-back tail). No NaNs. The output now sits at the frozen module's
+own level, so the limiter engages where it should: a 15 s stream peaks at 0.99
+with 54 samples (0.015%) at the limiter, where the previous build peaked at 0.74
+and never reached it. Seam steps scale with that level and stay of the same order
+as the stream's own largest steps: on a 32-token stream at 8 tokens per chunk the
+three seams measure 0.003 / 0.006 / 0.201 against a stream p99.9 step of 0.148
+and a maximum of 0.201 (the previous build: 0.000 / 0.001 / 0.048 against 0.040 /
+0.054).
+
+Weight dtype sweep (K=8, 1 token, previous build): flow fp32 8.86 / fp16 6.78 ms,
+HiFT fp32 3.17 / fp16 2.44 ms. The hand-written flow kernels run on fp16 only: at
+fp32 the doubled traffic makes them slower than MLX's tiled ops, and bf16 has no
+kernel, so both keep the generic path. `--q8` (all 317 activation quantisers) is
+off by default: 17.2 ms total, and it moves the mel by rms 0.052 against a
+0.034 rms floor.
 
 ## Where the time goes, and the target
 
@@ -252,19 +302,52 @@ without a bias silently became `const constant float&`); and
 `fast::layer_norm` returns garbage if the input is fp16 and the weight/bias are
 fp32, which is easy to produce accidentally because `array * 0.5f` promotes.
 
-**Reaching 5-6 ms** needs the flow at ~3 ms. What is left there, in measured
-order: the four projections (~43 us per block, 2.4 ms, bandwidth bound at the
-projection's 18x weight re-read - the variants that fix the traffic all lose
-more to instruction count), the estimator's 15 resnets (~2.4 ms, 3 dispatches
-per conv: fusing normalise and Mish into `conv_fused` as a second phase is the
-concrete next step), and the attention (~12 us per block, 0.7 ms).
+**The second round: fusing the Conformer and the estimator resnets.** The first
+round left ~1500 dispatches in the flow. Now it is ~400 (Conformer layers 23 ->
+5 each, estimator resnets 17 -> 2 each, transformer blocks 17 -> 5 each with one
+less gate), and the flow measures 6.77 -> 5.51 ms. That is 1.23x for 3.7x fewer
+dispatches, and the reason it is not more is the table above: a dispatch in this
+graph costs 10-14 us, so the 330 remaining ones are ~4.5 ms on their own. The
+fusions were:
+
+| stage | dispatches | now |
+|---|---|---|
+| Conformer layer | ~23 | 5: norm+q|k|v projection, relative-position attention, residual+`linear_out`, norm+SiLU+`w_1`, residual+`w_2` |
+| estimator transformer block | 17 | 5 (same shape) |
+| estimator resnet (3 convs) | 17 | 2: `conv_ln_mish` (conv + LayerNorm + Mish + this resnet's shift), then `conv_ln_mish` (conv + LayerNorm + Mish + conv(x) as the residual) |
+| causal conv in the estimator | 4 (zero concat, conv1d, bias, then the norm) | 1 |
+
+Cutting the remaining 330 was attempted and measured, not assumed:
+
+| variant | result |
+|---|---|
+| one thread per column, all T accumulators (weight read once, traffic independent of T) | 3x slower (the grid is only N=1056 threads): 25.6 vs 8.0 ms per chunk |
+| two rows per thread (halves the weight re-read, 2 accumulators) | 13% slower (8.89 vs 7.86 ms): the projection is latency-bound, not bandwidth-bound |
+| estimator convs through MLX `conv1d` + a separate `norm_mish` (5 dispatches, MLX's tiled GEMM) | 2% slower (8.51 vs 8.38): the conv is over before the dispatch matters |
+| transposing the conv weights to `[ks, cin, cout]` so warp lanes read coalesced | neutral for the fused conv (it read the weights 18x either way) but required by `conv_ln_mish` |
+
+So the flow at 5.5 ms is 330 dispatches at the hardware floor for these shapes
+(`matmul [18,176]x[176,352]` is 10.4 us on this machine, and `fused_gemm` is
+8-12 us for all four projection shapes). **Reaching 4.5-5.5 ms total** needs the
+flow at ~2.5 ms, i.e. ~200 dispatches, and the estimator's 56 transformer blocks
+alone are 280. The only structural way left is to fuse whole transformer blocks
+(stage boundaries need a device-wide barrier, which Metal does not have in one
+dispatch) or to reduce what the model computes.
+
+A note on measuring this machine: `mx::eval` of a trivial graph costs 135 us when
+other GPU work is running, and 2.4 us when it is not, so isolated per-op
+timings swing by 5x while end-to-end chunk timings stay within 2%. Every number
+here is either an interleaved A/B in one window or the minimum of many warm
+repetitions; the previous build is quoted alongside for exactly that reason.
 
 ## Status
 
 Done and measured: flow and vocoder on Metal, one Euler step, voice/speaker
 caching, prompt-token slicing, fp32/fp16/bf16 weights, optional 8-bit activation
 quantisers, streaming with left context + carried source phase + overlap
-cross-fade, verification against the frozen module, latency tables above.
+cross-fade, verification against the frozen module at 44.7 dB mel SNR, the
+Conformer/resnet/transformer-block fusions above, and one shared flow+vocoder
+graph per chunk. Latency tables above.
 
-Not done: the fused-kernel work described above; batched (multi-voice) decode;
-the CUDA variant of the archive is unused.
+Not done: batched (multi-voice) decode; the CUDA variant of the archive is
+unused; the flow is 3 ms short of the target for the structural reason above.

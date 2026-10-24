@@ -445,11 +445,19 @@ struct HiFT::Impl {
                             const std::vector<float>& phase_rand,
                             const std::vector<float>& noise, bool apply_fade,
                             std::vector<float>* stream) {
+    // input mel is channel-major [80, frames]; MLX conv is channels-last
+    array melc = mx::transpose(from_vec(mel, {1, 80, frames}), {0, 2, 1});
+    return decode_cl(melc, frames, phase_rand, noise, apply_fade, stream);
+  }
+
+  // melc: [1, frames, 80] channels-last, on the GPU already (flow -> vocoder).
+  std::vector<float> decode_cl(array melc, int frames,
+                               const std::vector<float>& phase_rand,
+                               const std::vector<float>& noise, bool apply_fade,
+                               std::vector<float>* stream) {
     std::vector<float> phase_acc_local, uv;
     std::vector<float>& phase_acc = stream ? *stream : phase_acc_local;
     std::vector<float> s_stft;
-    // input mel is channel-major [80, frames]; MLX conv is channels-last
-    array melc = mx::transpose(from_vec(mel, {1, 80, frames}), {0, 2, 1});
     if (dt != mx::float32) melc = mx::astype(melc, dt);
     source(melc, frames, noise, s_stft, phase_acc, uv, phase_rand.data());
     int L = frames * 480;
@@ -544,6 +552,13 @@ std::vector<float> HiFT::decode(const std::vector<float>& mel, int frames,
                                 const std::vector<float>& noise, bool fade,
                                 std::vector<float>* stream) {
   return impl_->decode(mel, frames, phase_rand, noise, fade, stream);
+}
+
+std::vector<float> HiFT::decode_array(const array& mel_cl, int frames,
+                                      const std::vector<float>& phase_rand,
+                                      const std::vector<float>& noise, bool fade,
+                                      std::vector<float>* stream) {
+  return impl_->decode_cl(mel_cl, frames, phase_rand, noise, fade, stream);
 }
 
 }  // namespace vocoder

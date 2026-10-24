@@ -36,11 +36,18 @@ struct S3Options {
   bool quant_acts = false;
   // Weight compute dtype override ("f32" | "f16" | "bf16"); empty = file dtype.
   std::string dtype;
+  // Force the flow's mel to complete before the vocoder starts, so the two
+  // halves can be timed separately. Off by default: the mel stays on the GPU
+  // and the vocoder consumes it in the same graph, which is both faster and how
+  // the streaming path runs. `last_timing().flow_ms` is the flow's submit time
+  // in that mode.
+  bool split_timing = false;
 };
 
 struct S3Timing {
   double flow_ms = 0.0;
   double hift_ms = 0.0;
+  double total_ms = 0.0;
   int tokens = 0;
   size_t samples = 0;
   size_t samples_in = 0;  // samples the vocoder produced for the chunk

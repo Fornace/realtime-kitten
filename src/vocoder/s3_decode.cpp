@@ -13,6 +13,8 @@
 //   --mel f.f32        write the flow's mel for the chunk (80 x frames)
 //   --z f.f32          use this initial flow noise ([80, 2*(K+n)], channel-major)
 //   --reps 20          repeats for the warm single-chunk measurement
+//   --split            force the flow's mel to complete before the vocoder, so
+//                      the flow/hift split is measured with a real barrier
 //   --q8               enable the BitNet activation quantisers
 //   --dtype f16|bf16   override the weight compute dtype
 //   --seed N           noise seed
@@ -41,6 +43,9 @@ static double median(std::vector<double> v) {
   if (v.empty()) return 0.0;
   std::sort(v.begin(), v.end());
   return v[v.size() / 2];
+}
+static double best(const std::vector<double>& v) {
+  return v.empty() ? 0.0 : *std::min_element(v.begin(), v.end());
 }
 static std::vector<int> parse_ids(const char* s) {
   std::vector<int> out;
@@ -117,6 +122,8 @@ int main(int argc, char** argv) {
       mel_path = val();
     } else if (a == "--z") {
       z_path = val();
+    } else if (a == "--split") {
+      opts.split_timing = true;
     } else if (a == "--reps") {
       reps = std::atoi(val());
     } else if (a == "--seed") {
@@ -159,10 +166,12 @@ int main(int argc, char** argv) {
       }
       if (r == reps + 1) {
         const double held = double(pcm.size() + opts.crossfade_samples);
-        std::printf("chunk flow %.2f ms  hift %.2f ms  total %.2f ms  "
-                    "(%d tokens -> %zu samples = %.1f ms audio, RTF %.3f)\n",
-                    median(flow_ms), median(hift_ms), median(total_ms), n,
-                    pcm.size(), held / 24.0, median(total_ms) / (held / 24.0));
+        std::printf("chunk flow %.2f (best %.2f) ms  hift %.2f (best %.2f) ms  "
+                    "total %.2f (best %.2f) ms  "
+                    "(%d tokens -> %zu samples = %.1f ms audio, RTF %.3f best %.3f)\n",
+                    median(flow_ms), best(flow_ms), median(hift_ms), best(hift_ms),
+                    median(total_ms), best(total_ms), n, pcm.size(), held / 24.0,
+                    median(total_ms) / (held / 24.0), best(total_ms) / (held / 24.0));
       }
     }
     if (!mel_path.empty()) {

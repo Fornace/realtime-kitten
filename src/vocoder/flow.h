@@ -16,6 +16,8 @@
 // fp16 or bf16). Torch layouts are transposed once at load.
 #pragma once
 
+#include <mlx/mlx.h>
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -71,7 +73,8 @@ class Flow {
   // tokens: generated ids, prompt_token: last K voice prompt tokens,
   // prompt_feat: [prompt_frames, n_mels] row-major (as stored in voices.json),
   // spks: speaker() output, z: optional [80, 2*(K+n)] channel-major noise
-  // (nullptr draws it from `seed`). Returns mel [n_mels, 2*n] channel-major.
+  // (nullptr draws it from `seed`). Returns mel [n_mels, 2*n] channel-major,
+  // which forces a host copy.
   std::vector<float> mel(const std::vector<int>& tokens,
                          const std::vector<int>& prompt_token,
                          const std::vector<float>& prompt_feat, int prompt_frames,
@@ -84,6 +87,17 @@ class Flow {
                              const std::vector<float>& prompt_feat,
                              int prompt_frames, const std::vector<float>& spks,
                              const float* z, uint64_t seed);
+
+  // Same computation as mel()/mel_all(), returned as a GPU array
+  // [1, frames, n_mels] (channels-last) instead of host floats. The graph is
+  // not evaluated: the result stays on the GPU until the caller (or the
+  // vocoder that consumes it) forces it, so flow -> vocoder needs no host
+  // round-trip and no synchronisation in between.
+  mlx::core::array mel_array(const std::vector<int>& tokens,
+                            const std::vector<int>& prompt_token,
+                            const std::vector<float>& prompt_feat, int prompt_frames,
+                            const std::vector<float>& spks, const float* z,
+                            uint64_t seed, bool all_frames = false);
 
  private:
   Flow();

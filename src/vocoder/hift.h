@@ -1,6 +1,8 @@
 // HiFT vocoder: mel [80, T] -> 24 kHz waveform.
 #pragma once
 
+#include <mlx/mlx.h>
+
 #include <string>
 #include <vector>
 
@@ -35,6 +37,14 @@ class HiFT {
                             const std::vector<float>& phase_rand,
                             const std::vector<float>& noise, bool fade = true,
                             std::vector<float>* stream = nullptr);
+
+  // Same, with the mel already on the GPU (channels-last [1, frames, n_mels],
+  // fp32 or fp16). This is what the flow's mel_array() returns, so the mel never
+  // leaves the device between the two halves of the decoder.
+  std::vector<float> decode_array(const mlx::core::array& mel_cl, int frames,
+                                  const std::vector<float>& phase_rand,
+                                  const std::vector<float>& noise, bool fade = true,
+                                  std::vector<float>* stream = nullptr);
 
  private:
   struct Impl;
