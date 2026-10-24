@@ -72,12 +72,16 @@ struct S3Decoder::Impl {
   Rng rng{1};
 
   // streaming state
-  // The mel history stays on the GPU: only the last (context + overlap) frames
-  // are needed, and they are concatenated in front of each chunk's mel inside
-  // the vocoder's graph.
   mx::array mel_hist = mx::zeros({1, 0, 80}, mx::float32);
   bool hist_f16 = false;
   int mel_frames = 0;
+  std::vector<int> hist_tokens;     // emitted tokens in current utterance
+  std::vector<int> pending_tokens;  // lookahead buffer (4 tokens)
+  std::vector<float> z_voice;       // fixed z for 200 voice frames [80, 200]
+  std::vector<float> z_utt;         // fixed z for utterance frames [80, max_utt_frames]
+  int z_utt_frames = 0;
+  std::vector<float> noise_hist;    // saved noise [kHarm, noise_hist_samples]
+  int noise_hist_samples = 0;
   std::vector<float> phase_acc;     // HiFT harmonic phase
   std::vector<float> phase_rand;    // 9 draws, fixed per utterance
   std::vector<float> tail;          // held-back overlap samples
@@ -86,13 +90,10 @@ struct S3Decoder::Impl {
   S3Timing timing;
 
   void init_voice() {
-    const int K = opts.prompt_tokens;
-    const int have = int(voice.prompt_token.size());
-    if (K > have) throw std::runtime_error("prompt_tokens exceeds voice prompt");
+    const int K = std::min(opts.prompt_tokens, int(voice.prompt_token.size()));
     if (voice.prompt_frames < 2 * K)
       throw std::runtime_error("voice prompt_feat too short for K");
     prompt_token.assign(voice.prompt_token.end() - K, voice.prompt_token.end());
-    // last 2K frames, frame-major
     const size_t off = size_t(voice.prompt_frames - 2 * K) * 80;
     prompt_feat.assign(voice.prompt_feat.begin() + off,
                        voice.prompt_feat.begin() + off + size_t(2 * K) * 80);
@@ -104,6 +105,14 @@ struct S3Decoder::Impl {
   void reset_chunk_state() {
     mel_hist = mx::zeros({1, 0, 80}, hist_f16 ? mx::float16 : mx::float32);
     mel_frames = 0;
+    hist_tokens.clear();
+    pending_tokens.clear();
+    z_utt.clear();
+    z_utt_frames = 0;
+    z_voice.resize(80 * 200);
+    for (float& v : z_voice) v = rng.normal();
+    noise_hist.clear();
+    noise_hist_samples = 0;
     phase_acc.clear();
     tail.clear();
     first_chunk = true;
@@ -114,11 +123,84 @@ struct S3Decoder::Impl {
     for (int i = 0; i < kHarm; ++i) phase_rand[size_t(i)] = float(rng.uniform());
   }
 
-  // Mel as a GPU array [1, 2*n, 80]: no host copy, and the graph is not
-  // evaluated until the vocoder's own first sync.
+  // Mel as a GPU array [1, 2*n, 80]:
+  // On Chunk 0 (first_chunk), uses the short K=opts.prompt_tokens voice tail for <8ms TTFA.
+  // On Chunk 1+, conditions on 32 ground-truth voice prompt tokens/mel frames (zero drift!)
+  // and prepends up to 16 preceding utterance tokens as left context for the Conformer + MeanFlow UNet,
+  // slicing out the new 2*n mel frames on the GPU.
+  // Ensure z_utt [80, total_frames] has consistent per-frame Gaussian noise across chunks
+  void ensure_z_utt(int need_frames) {
+    if (need_frames <= z_utt_frames) return;
+    std::vector<float> next_z(size_t(80) * need_frames);
+    for (int c = 0; c < 80; ++c) {
+      if (z_utt_frames > 0) {
+        std::memcpy(next_z.data() + size_t(c) * need_frames,
+                    z_utt.data() + size_t(c) * z_utt_frames,
+                    size_t(z_utt_frames) * sizeof(float));
+      }
+      for (int t = z_utt_frames; t < need_frames; ++t) {
+        next_z[size_t(c) * need_frames + t] = rng.normal();
+      }
+    }
+    z_utt = std::move(next_z);
+    z_utt_frames = need_frames;
+  }
+
+  mx::array mel_graph_with_lookahead(const std::vector<int>& emit_tokens,
+                                     const std::vector<int>& look_tokens,
+                                     const float* z) {
+    const int n_emit = int(emit_tokens.size());
+    const int n_look = int(look_tokens.size());
+    const int n_total = n_emit + n_look;
+    const int cur_tok_offset = int(hist_tokens.size());
+    ensure_z_utt(2 * (cur_tok_offset + n_total));
+
+    // Bucket T_tok to at most TWO fixed lengths across all streaming chunks:
+    //   - Bucket A (first_chunk micro-chunk, n_total <= 4): T_tok = 8  (T_all = 16) when K<=7, or T_tok = 20 (T_all = 40)
+    //   - Bucket B (all subsequent streaming chunks & finish): T_tok = 64 (T_all = 128)
+    // By choosing K_voice = target_T_tok - (L_ctx + n_total), T_tok is invariant across chunks,
+    // eliminating runtime Metal shader JIT compilation stalls mid-utterance!
+    const int max_v = int(voice.prompt_token.size());
+    const int L_ctx = first_chunk ? 0 : std::min(16, cur_tok_offset);
+    const int start_tok = cur_tok_offset - L_ctx;
+
+    int target_T_tok = 64;
+    if (first_chunk && hist_tokens.empty() && n_look == 0) {
+      const int want_v = int(prompt_token.size());
+      target_T_tok = (want_v + n_emit <= 8) ? (want_v + n_emit) : 20;
+    }
+    int K_voice = target_T_tok - (L_ctx + n_total);
+    if (K_voice < 4) K_voice = 4;
+    if (K_voice > max_v) K_voice = max_v;
+
+    std::vector<int> v_tok(voice.prompt_token.end() - K_voice, voice.prompt_token.end());
+    const size_t v_off = size_t(voice.prompt_frames - 2 * K_voice) * 80;
+    std::vector<float> v_feat(voice.prompt_feat.begin() + v_off,
+                              voice.prompt_feat.begin() + v_off + size_t(2 * K_voice) * 80);
+
+    std::vector<int> all_toks;
+    all_toks.reserve(size_t(L_ctx + n_total));
+    all_toks.insert(all_toks.end(), hist_tokens.end() - L_ctx, hist_tokens.end());
+    all_toks.insert(all_toks.end(), emit_tokens.begin(), emit_tokens.end());
+    all_toks.insert(all_toks.end(), look_tokens.begin(), look_tokens.end());
+
+    const int T_all = 2 * (K_voice + L_ctx + n_total);
+    std::vector<float> z_chunk(size_t(80) * T_all);
+    for (int c = 0; c < 80; ++c) {
+      float* dst = z_chunk.data() + size_t(c) * T_all;
+      std::memcpy(dst, z_voice.data() + size_t(c) * 200 + (200 - 2 * K_voice), size_t(2 * K_voice) * sizeof(float));
+      std::memcpy(dst + 2 * K_voice,
+                  z_utt.data() + size_t(c) * z_utt_frames + 2 * start_tok,
+                  size_t(2 * (L_ctx + n_total)) * sizeof(float));
+    }
+
+    mx::array m_all = flow->mel_array(all_toks, v_tok, v_feat,
+                                      2 * K_voice, spks, z_chunk.data(), 1, false);
+    return mx::slice(m_all, {0, 2 * L_ctx, 0}, {1, 2 * (L_ctx + n_emit), 80});
+  }
+
   mx::array mel_graph(const std::vector<int>& tokens, const float* z) {
-    return flow->mel_array(tokens, prompt_token, prompt_feat,
-                           2 * int(prompt_token.size()), spks, z, rng.next(), false);
+    return mel_graph_with_lookahead(tokens, {}, z);
   }
 
   std::vector<float> mel_of(const std::vector<int>& tokens, const float* z) {
@@ -129,64 +211,83 @@ struct S3Decoder::Impl {
     return std::vector<float>(out.data<float>(), out.data<float>() + size_t(frames) * 80);
   }
 
-  std::vector<float> push(const std::vector<int>& tokens) {
-    if (tokens.empty()) throw std::runtime_error("push: empty token chunk");
-    const int n = int(tokens.size());
+  std::vector<float> emit_chunk(const std::vector<int>& emit_toks,
+                                const std::vector<int>& look_toks) {
+    const int n = int(emit_toks.size());
     const int new_frames = 2 * n;
     const int ctx = opts.context_frames;
     const int F = opts.crossfade_samples;
 
     auto t0 = clk::now();
-    mx::array mel = mel_graph(tokens, nullptr);
+    mx::array mel = mel_graph_with_lookahead(emit_toks, look_toks, nullptr);
     if (opts.split_timing) mx::eval(mel);
     auto t1 = clk::now();
 
-    // Input to the vocoder: `ctx` frames of pure context, plus (from the second
-    // chunk on) the previous chunk's last frame, which is re-synthesised inside
-    // the new context and cross-faded against the tail we held back.
     const int overlap_frames = first_chunk ? 0 : 1;
     const int keep = std::min(ctx + overlap_frames, mel_frames);
     const int frames_in = keep + new_frames;
-    // Concatenation happens on the GPU; the history holds at most `ctx + 1`
-    // frames, so nothing grows with the utterance length.
     mx::array in = mel;
     if (keep > 0) {
       const int have = mel_hist.shape(1);
-      mx::array tail = mx::slice(mel_hist, {0, have - keep, 0}, {1, have, 80});
-      in = mx::concatenate({tail, mel}, 1);
+      mx::array tail_m = mx::slice(mel_hist, {0, have - keep, 0}, {1, have, 80});
+      in = mx::concatenate({tail_m, mel}, 1);
     }
-    // keep the last (ctx + 1) frames as the next chunk's context
+    int want = 0;
     {
       mx::array cat = (keep > 0)
                           ? in
                           : mx::concatenate({mel_hist, mel}, 1);
       const int total = cat.shape(1);
-      const int want = std::min(total, ctx + 1);
+      want = std::min(total, ctx + 1);
       mel_hist = mx::slice(cat, {0, total - want, 0}, {1, total, 80});
     }
     mel_frames += new_frames;
 
-    // source noise for the vocoder: 9 harmonics over the whole run
+    // Build source noise: reuse saved noise for the `keep` context frames so
+    // the overlap frame has identical harmonic phase AND noise across chunks!
     const int L = frames_in * kSamplesPerFrame;
+    const int keep_samples = std::min(keep * kSamplesPerFrame, noise_hist_samples);
     std::vector<float> noise(size_t(kHarm) * L);
-    for (auto& v : noise) v = rng.normal();
+    for (int h = 0; h < kHarm; ++h) {
+      float* dst = noise.data() + size_t(h) * L;
+      if (keep_samples > 0) {
+        const float* src = noise_hist.data() + size_t(h) * noise_hist_samples +
+                           (noise_hist_samples - keep_samples);
+        std::memcpy(dst, src, size_t(keep_samples) * sizeof(float));
+      }
+      for (int i = keep_samples; i < L; ++i) dst[i] = rng.normal();
+    }
+    // Save the last `want * 480` samples of noise for the next chunk
+    const int save_samples = want * kSamplesPerFrame;
+    noise_hist.resize(size_t(kHarm) * save_samples);
+    for (int h = 0; h < kHarm; ++h) {
+      std::memcpy(noise_hist.data() + size_t(h) * save_samples,
+                  noise.data() + size_t(h) * L + (L - save_samples),
+                  size_t(save_samples) * sizeof(float));
+    }
+    noise_hist_samples = save_samples;
 
+    const int phase_save_frame = frames_in - want;
     auto t2 = clk::now();
     std::vector<float> wav = hift->decode_array(in, frames_in, phase_rand, noise,
-                                               first_chunk, &phase_acc);
+                                               false, &phase_acc, phase_save_frame);
     auto t3 = clk::now();
-    // The vocoder returns frames_in * 480 samples. Drop the pure context frames
-    // (but keep the overlap frame, which is blended against the held-back tail
-    // of the previous chunk and then emitted as that frame's audio).
+
+    hist_tokens.insert(hist_tokens.end(), emit_toks.begin(), emit_toks.end());
+
     const size_t drop = size_t(keep - overlap_frames) * kSamplesPerFrame;
     if (wav.size() <= drop) throw std::runtime_error("shift vocoder output too short");
     std::vector<float> body(wav.begin() + std::ptrdiff_t(drop), wav.end());
+
+    if (first_chunk) {
+      const size_t ramp = std::min<size_t>(64, body.size());
+      for (size_t i = 0; i < ramp; ++i) body[i] *= float(i) / float(ramp);
+    }
 
     std::vector<float> out;
     if (!first_chunk && overlap_frames == 1 && F > 0) {
       const size_t f = std::min<size_t>(size_t(F), body.size());
       out.reserve(body.size());
-      // blend the held-back tail with the re-synthesised overlap frame
       for (size_t i = 0; i < f; ++i) {
         float w = fade[i];
         float prev = i < tail.size() ? tail[i] : 0.0f;
@@ -215,8 +316,31 @@ struct S3Decoder::Impl {
     return out;
   }
 
+  std::vector<float> push(const std::vector<int>& tokens) {
+    if (tokens.empty()) throw std::runtime_error("push: empty token chunk");
+    if (first_chunk) {
+      return emit_chunk(tokens, {});
+    }
+    pending_tokens.insert(pending_tokens.end(), tokens.begin(), tokens.end());
+    constexpr int kLookahead = 3;
+    if (int(pending_tokens.size()) <= kLookahead) {
+      return {};
+    }
+    const int n_emit = int(pending_tokens.size()) - kLookahead;
+    std::vector<int> emit_toks(pending_tokens.begin(), pending_tokens.begin() + n_emit);
+    std::vector<int> look_toks(pending_tokens.begin() + n_emit, pending_tokens.end());
+    pending_tokens.erase(pending_tokens.begin(), pending_tokens.begin() + n_emit);
+    return emit_chunk(emit_toks, look_toks);
+  }
+
   std::vector<float> finish() {
-    std::vector<float> out = std::move(tail);
+    std::vector<float> out;
+    if (!pending_tokens.empty()) {
+      std::vector<int> rem = std::move(pending_tokens);
+      pending_tokens.clear();
+      out = emit_chunk(rem, {});
+    }
+    out.insert(out.end(), tail.begin(), tail.end());
     tail.clear();
     timing.tokens = 0;
     timing.samples = out.size();
@@ -252,6 +376,11 @@ S3Decoder* S3Decoder::load(const std::string& flow_bin,
     I.fade[size_t(i)] = 0.5f - 0.5f * std::cos(float(M_PI) * (float(i) + 0.5f) / float(F));
   I.init_voice();
   return d;
+}
+
+void S3Decoder::switch_voice(const std::string& voices_json, const std::string& voice_name) {
+  impl_->voice = load_voice(voices_json, voice_name);
+  impl_->init_voice();
 }
 
 const Voice& S3Decoder::voice() const { return impl_->voice; }

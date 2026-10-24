@@ -365,7 +365,8 @@ struct HiFT::Impl {
   // source sample for the STFT overlap.
   void source(const array& mel_in, int frames, const std::vector<float>& noise,
               std::vector<float>& s_stft_out, std::vector<float>& phase_acc,
-              std::vector<float>& uv_state, const float* phase_rand) {
+              std::vector<float>& uv_state, const float* phase_rand,
+              int phase_save_frame = -1) {
     // f0 predictor
     array x = mel_in;
     for (int i = 0; i < 5; ++i) {
@@ -388,15 +389,21 @@ struct HiFT::Impl {
 
     // harmonic phase accumulation (float32, sequential, as torch.cumsum)
     if (phase_acc.size() != size_t(kHarm)) phase_acc.assign(kHarm, 0.0f);
+    const int save_sample = (phase_save_frame >= 0 && phase_save_frame <= frames)
+                                ? (phase_save_frame * 480)
+                                : L;
     std::vector<float> theta((size_t(kHarm) * L));
     for (int h = 0; h < kHarm; ++h) {
       float acc = phase_acc[size_t(h)];
+      float saved_acc = acc;
       float inc = float(h + 1) / kSampleRate;
       for (int i = 0; i < L; ++i) {
+        if (i == save_sample) saved_acc = acc;
         acc = std::fmod(acc + ups[size_t(i)] * inc, 1.0f);
         theta[size_t(h) * L + i] = acc;
       }
-      phase_acc[size_t(h)] = acc;
+      if (save_sample == L) saved_acc = acc;
+      phase_acc[size_t(h)] = saved_acc;
     }
     std::vector<float> uv((size_t(L)));
     for (int i = 0; i < L; ++i) uv[size_t(i)] = ups[size_t(i)] > 10.0f ? 1.0f : 0.0f;
@@ -454,12 +461,13 @@ struct HiFT::Impl {
   std::vector<float> decode_cl(array melc, int frames,
                                const std::vector<float>& phase_rand,
                                const std::vector<float>& noise, bool apply_fade,
-                               std::vector<float>* stream) {
+                               std::vector<float>* stream,
+                               int phase_save_frame = -1) {
     std::vector<float> phase_acc_local, uv;
     std::vector<float>& phase_acc = stream ? *stream : phase_acc_local;
     std::vector<float> s_stft;
     if (dt != mx::float32) melc = mx::astype(melc, dt);
-    source(melc, frames, noise, s_stft, phase_acc, uv, phase_rand.data());
+    source(melc, frames, noise, s_stft, phase_acc, uv, phase_rand.data(), phase_save_frame);
     int L = frames * 480;
     int sfd = 1 + (L + 2 * 8 - kNfft) / kHop;
     if (getenv("HIFT_DUMP")) {
@@ -557,8 +565,9 @@ std::vector<float> HiFT::decode(const std::vector<float>& mel, int frames,
 std::vector<float> HiFT::decode_array(const array& mel_cl, int frames,
                                       const std::vector<float>& phase_rand,
                                       const std::vector<float>& noise, bool fade,
-                                      std::vector<float>* stream) {
-  return impl_->decode_cl(mel_cl, frames, phase_rand, noise, fade, stream);
+                                      std::vector<float>* stream,
+                                      int phase_save_frame) {
+  return impl_->decode_cl(mel_cl, frames, phase_rand, noise, fade, stream, phase_save_frame);
 }
 
 }  // namespace vocoder

@@ -44,7 +44,8 @@ class HiFT {
   std::vector<float> decode_array(const mlx::core::array& mel_cl, int frames,
                                   const std::vector<float>& phase_rand,
                                   const std::vector<float>& noise, bool fade = true,
-                                  std::vector<float>* stream = nullptr);
+                                  std::vector<float>* stream = nullptr,
+                                  int phase_save_frame = -1);
 
  private:
   struct Impl;

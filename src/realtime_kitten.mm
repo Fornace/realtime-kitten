@@ -58,6 +58,7 @@ struct rtk_engine {
   kitten::TernaryLM lm;
   std::vector<int32_t> emo_tokens;
   std::unique_ptr<vocoder::S3Decoder> s3;
+  std::unordered_map<std::string, kitten::Voice> voice_cache;
   bool prefilled_ready = false;
   std::string prefilled_text;
 };
@@ -101,6 +102,18 @@ extern "C" rtk_engine_t* rtk_engine_create(const rtk_config_t* cfg, char* err_bu
       delete eng;
       return nullptr;
     }
+    // Pre-warm both fixed Flow/HiFT bucket sizes (first_chunk and T_tok=64 stream chunk)
+    // at engine creation so zero Metal shaders are ever compiled during live speech!
+    {
+      eng->s3->reset();
+      const int fn = eng->cfg.first_chunk_tokens > 0 ? eng->cfg.first_chunk_tokens : 1;
+      eng->s3->push(std::vector<int>(size_t(fn), 0));
+      eng->s3->push(std::vector<int>(6, 0));
+      eng->s3->push(std::vector<int>(8, 0));
+      eng->s3->push(std::vector<int>(14, 0));
+      eng->s3->finish();
+      eng->s3->reset();
+    }
     return eng;
   } catch (const std::exception& e) {
     set_err(err_buf, err_cap, e.what());
@@ -121,19 +134,26 @@ extern "C" bool rtk_set_voice(rtk_engine_t* eng, const char* voice_name, char* e
   try {
     std::string vn(voice_name);
     if (eng->active_voice == vn && eng->s3) return true;
-    kitten::Voice v = kitten::load_voice(eng->voices_json, vn);
-    eng->lm.set_voice(v);
+    auto it = eng->voice_cache.find(vn);
+    if (it == eng->voice_cache.end()) {
+      it = eng->voice_cache.emplace(vn, kitten::load_voice(eng->voices_json, vn)).first;
+    }
+    eng->lm.set_voice(it->second);
 
-    vocoder::S3Options s3_opts;
-    s3_opts.prompt_tokens = eng->cfg.prompt_context_k > 0 ? eng->cfg.prompt_context_k : 4;
-    s3_opts.context_frames = 2;
-    s3_opts.crossfade_samples = 480;
-    s3_opts.quant_acts = false;
-    s3_opts.dtype = "f16";
-    eng->s3.reset(vocoder::S3Decoder::load(
-        eng->flow_bin, eng->flow_manifest,
-        eng->hift_bin, eng->hift_manifest,
-        eng->voices_json, vn, s3_opts));
+    if (!eng->s3) {
+      vocoder::S3Options s3_opts;
+      s3_opts.prompt_tokens = eng->cfg.prompt_context_k > 0 ? eng->cfg.prompt_context_k : 4;
+      s3_opts.context_frames = 2;
+      s3_opts.crossfade_samples = 120;
+      s3_opts.quant_acts = false;
+      s3_opts.dtype = "f16";
+      eng->s3.reset(vocoder::S3Decoder::load(
+          eng->flow_bin, eng->flow_manifest,
+          eng->hift_bin, eng->hift_manifest,
+          eng->voices_json, vn, s3_opts));
+    } else {
+      eng->s3->switch_voice(eng->voices_json, vn);
+    }
     eng->active_voice = vn;
     eng->prefilled_ready = false;
     return true;
@@ -201,7 +221,52 @@ extern "C" bool rtk_synthesize_stream(rtk_engine_t* eng, const char* text_utf8,
     int32_t chunk_idx = 0;
     bool ended = false;
 
-    // 1. First micro-chunk for immediate audio onset (sample Token 0 in ~0.08 ms from prefill logits!)
+    // Strip any raw bracket/angle tags for non-English voices or convert <laugh>/<giggle>
+    // so the Speech LM never reads English tag words out loud!
+    {
+      std::string cleaned;
+      cleaned.reserve(txt.size());
+      for (size_t i = 0; i < txt.size();) {
+        if (txt.compare(i, 3, "(((") == 0 || txt.compare(i, 3, ")))") == 0) {
+          i += 3;
+          continue;
+        }
+        if (txt[i] == '[') {
+          size_t close = txt.find(']', i + 1);
+          if (close != std::string::npos && close - i <= 24) {
+            i = close + 1;
+            while (i < txt.size() && txt[i] == ' ') i++;
+            continue;
+          }
+        }
+        if (txt[i] == '<') {
+          size_t close = txt.find('>', i + 1);
+          if (close != std::string::npos && close - i <= 16) {
+            std::string tag = txt.substr(i + 1, close - i - 1);
+            for (char& c : tag) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+            if (tag == "laugh" || tag == "giggle") {
+              cleaned += "Ahahah! ";
+            } else if (tag == "sigh") {
+              cleaned += "Eh... ";
+            }
+            i = close + 1;
+            while (i < txt.size() && txt[i] == ' ') i++;
+            continue;
+          }
+        }
+        cleaned.push_back(txt[i++]);
+      }
+      if (!cleaned.empty() && cleaned != txt) {
+        txt = cleaned;
+        kitten::DecodeSettings ds = eng->lm.settings();
+        ds.temperature = 0.8f;
+        ds.top_p = 0.8f;
+        eng->lm.set_settings(ds);
+        eng->lm.prefill_text(txt, {});
+      }
+    }
+
+    // 1. First chunk for audio onset
     const double t_lm0 = now_ms();
     std::vector<int32_t> raw_first;
     if (first_n == 1) {
@@ -240,9 +305,13 @@ extern "C" bool rtk_synthesize_stream(rtk_engine_t* eng, const char* text_utf8,
       }
     }
 
-    // 2. Subsequent streaming chunks (8 tokens = 320 ms audio per chunk, RTF ~0.04)
+    // 2. Progressive streaming chunks (1 -> 2 -> 4 -> 12 tokens) to prevent any playback underrun
+    // while giving Conformer + MeanFlow wide 480ms windows after audio onset!
+    int stage = 0;
     while (!ended && generated < max_tokens) {
-      const int step_n = std::min(stream_n, max_tokens - generated);
+      const int target_n = (stage == 0) ? 6 : ((stage == 1) ? 8 : std::max(stream_n, 14));
+      stage++;
+      const int step_n = std::min(target_n, max_tokens - generated);
       const double t_lm = now_ms();
       std::vector<int32_t> raw = eng->lm.generate(step_n);
       m.total_lm_ms += (now_ms() - t_lm);

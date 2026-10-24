@@ -67,6 +67,7 @@ class S3Decoder {
                          const std::string& voice,
                          const S3Options& opts = S3Options{});
 
+  void switch_voice(const std::string& voices_json, const std::string& voice);
   const Voice& voice() const;
   const S3Options& options() const;
   // Weight dtype actually in use for each half ("f32" | "f16" | "bf16").
