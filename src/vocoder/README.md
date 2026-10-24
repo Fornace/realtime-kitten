@@ -185,13 +185,14 @@ share one eval, so the honest end-to-end number is the total column:
 
 | config | flow (split) | HiFT (split) | total, previous | total, now | audio | RTF |
 |---|---|---|---|---|---|---|
-| K=4, 1 token | 6.40 -> 5.30 ms | 2.44 ms | 8.93 ms | **7.45 ms** | 40 ms | 0.19 |
-| K=8, 1 token | 6.77 -> 5.51 ms | 2.43 ms | 9.31 ms | **7.80 ms** | 40 ms | 0.20 |
-| K=8, 2 tokens | 6.84 -> 5.60 ms | 2.84 ms | 9.88 ms | **8.38 ms** | 80 ms | 0.10 |
+| K=4, 1 token | 6.40 -> 5.13 ms | 2.42 ms | 8.95 ms | **7.43 ms** | 40 ms | 0.19 |
+| K=8, 1 token | 6.76 -> 5.51 ms | 2.43 ms | 9.29 ms | **7.80 ms** | 40 ms | 0.20 |
+| K=8, 2 tokens | 6.86 -> 5.55 ms | 2.85 ms | 9.87 ms | **8.41 ms** | 80 ms | 0.10 |
 
 `--split` forces the mel to complete between the halves so the flow/vocoder
 split is a real barrier; without it `push()` issues one graph and one sync, which
-is the 7.45-8.38 ms above (1.15-1.18x the barrier-measured sum).
+is the 7.43-8.41 ms above (1.02x the barrier-measured sum, i.e. the handoff
+itself is free).
 
 Streaming the voice's 396-token reference utterance (15.8 s of audio), with mel
 left context, carried harmonic phase and a 480-sample overlap cross-fade (48

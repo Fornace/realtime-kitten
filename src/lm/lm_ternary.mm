@@ -52,6 +52,34 @@ inline float bf16_to_float(uint16_t bits) {
   return f;
 }
 
+// IEEE binary16 -> float32 (the fp16 activation copy the fast prefill consumes)
+inline float half_to_float(uint16_t h) {
+  const uint32_t sign = uint32_t(h & 0x8000u) << 16;
+  const uint32_t exp = (h >> 10) & 0x1Fu;
+  const uint32_t mant = h & 0x3FFu;
+  uint32_t bits;
+  if (exp == 0) {
+    if (mant == 0) {
+      bits = sign;
+    } else {
+      uint32_t e = 127 - 15 + 1;
+      uint32_t m = mant;
+      while ((m & 0x400u) == 0) {
+        m <<= 1;
+        --e;
+      }
+      bits = sign | (e << 23) | ((m & 0x3FFu) << 13);
+    }
+  } else if (exp == 31) {
+    bits = sign | 0x7F800000u | (mant << 13);
+  } else {
+    bits = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+  }
+  float f;
+  std::memcpy(&f, &bits, 4);
+  return f;
+}
+
 struct MappedFile {
   const uint8_t* data = nullptr;
   size_t size = 0;
@@ -404,10 +432,11 @@ void unpack_tile(const uint8_t* codes, uint32_t rows, uint32_t k, uint32_t kbloc
   }
 }
 
-void transpose_scales(const uint16_t* src, uint32_t rows, uint32_t groups, float* dst) {
+// [row][group] -> [group][row]; bf16 in, bf16 out, so the stored scale is bit-identical
+void transpose_scales(const uint16_t* src, uint32_t rows, uint32_t groups, uint16_t* dst) {
   for (uint32_t g = 0; g < groups; ++g) {
-    float* row = dst + uint64_t(g) * rows;
-    for (uint32_t r = 0; r < rows; ++r) row[r] = bf16_to_float(src[uint64_t(r) * groups + g]);
+    uint16_t* row = dst + uint64_t(g) * rows;
+    for (uint32_t r = 0; r < rows; ++r) row[r] = src[uint64_t(r) * groups + g];
   }
 }
 
@@ -434,18 +463,17 @@ void parallel_for(uint32_t count, Fn fn) {
 // uniform structs: byte-compatible with kitten_lm.metal
 
 struct UniformEmbed { uint32_t speaker, from_gpu; };
-struct UniformNorm { float eps; uint32_t n, pad0, pad1; };
+struct UniformNorm { float eps; uint32_t n, dec, pad; };
 struct UniformGemv {
   uint32_t nmat, residual;
   uint32_t rows[3], k[3], woff[3], soff[3];
 };
 struct UniformRope { uint32_t layer, cap; float eps; uint32_t pad; };
-struct UniformAttn { uint32_t layer, cap; float scale; uint32_t pad; };
+struct UniformAttn { uint32_t layer, cap; float scale; uint32_t dec; };
 struct UniformSilu { uint32_t rows, pad[3]; };
 struct UniformGemm {
   uint32_t rows, k, kblocks, chunk, woff, soff, residual, pad;
 };
-struct UniformReduce { uint32_t rows, splits, residual, pad; };
 struct UniformExtract { uint32_t rows, col; };
 struct UniformLm { uint32_t rows, k; };
 struct UniformSample {
@@ -464,6 +492,8 @@ struct UniformFill { uint32_t words, value; };
 
 constexpr uint32_t kUniformStride = 256;  // bytes per dispatch slot
 constexpr float kRmsEps = 1e-6f;
+// the fp16 activation tiles are stored divided by this (see kitten_lm.metal)
+constexpr float kActScale = 1024.0f;
 
 // step buffer layout, mirrored from kitten_lm.metal
 constexpr uint32_t kStepIndex = 0;
@@ -488,7 +518,7 @@ const char* const kLinearNames[kLinearCount] = {
 struct LinearPlan {
   uint32_t rows = 0, k = 0;
   uint32_t woff = 0, soff = 0;
-  uint32_t ksplit = 0, chunk = 0;
+  uint32_t chunk = 0;  // k-blocks per warp of the prefill GEMM (an eighth of K)
 };
 
 struct LayerPlan {
@@ -499,9 +529,8 @@ struct LayerPlan {
 struct LayerSlots {
   uint32_t norm_hidden[2];
   uint32_t gemv_qkv, gemv_o, gemv_gu, gemv_down;
-  uint32_t rope, attn, silu;
+  uint32_t rope, attn, attn_dec, silu, silu_dec;
   uint32_t gemm[kLinearCount];
-  uint32_t reduce[kLinearCount];
 };
 
 }  // namespace
@@ -519,14 +548,11 @@ struct TernaryLM::Impl {
   uint32_t freqs_off = 0;
   uint32_t total_words = 0;
   uint32_t total_scales = 0;
-  uint32_t partial_slots = 0;
-  uint32_t partial_elems = 0;
 
   // activation buffer offsets (bytes)
   struct Act {
-    uint32_t x, xn, xnh, xnc, q, k, v, attn, attnc, gate, up, act, acth, actc,
+    uint32_t x, xn, xnh, xnc, q, k, v, attn, attnc, atth, gate, up, act, acth, actc,
         xlast, logits, cand_idx, cand_val, tokens, speaker;
-    uint32_t part[3];
   } act{};
 
   BpeTokenizer tokenizer;
@@ -538,41 +564,44 @@ struct TernaryLM::Impl {
   int position = 0;
   bool prefilled = false;
 
-  // Metal
+  // -- Metal ---------------------------------------------------------------
   id<MTLDevice> dev = nil;
-  id<MTL4CommandQueue> queue = nil;
-  id<MTL4CommandAllocator> alloc = nil;
-  id<MTL4Compiler> compiler = nil;
+  id<MTLCommandQueue> queue = nil;
   id<MTLLibrary> library = nil;
-  id<MTLSharedEvent> event = nil;
-  id<MTLResidencySet> residency = nil;
+  id<MTLComputeCommandEncoder> enc = nil;
+  id<MTLCommandBuffer> current_cb = nil;
 
-  id<MTLBuffer> wbuf = nil, sbuf = nil, embbuf = nil, lmbuf = nil, kvbuf = nil,
-                actbuf = nil, normbuf = nil, stepbuf = nil, ubuf = nil, tokbuf = nil,
-                statebuf = nil;
+  enum BufIndex { BufW = 0, BufS, BufEmb, BufLm, BufKv, BufAct, BufNorm, BufStep, BufU,
+                  BufTok, BufState, BufCount };
+  id<MTLBuffer> bufs[BufCount] = {};
+  id<MTLBuffer> wbuf = nil, sbuf = nil, embbuf = nil, lmbuf = nil, kvbuf = nil, actbuf = nil,
+                normbuf = nil, stepbuf = nil, ubuf = nil, tokbuf = nil, statebuf = nil;
 
-  enum Pipeline {
-    PEmbed = 0, PNorm, PGemv, PGemmF32, PGemmH2, PReduce, PExtract, PLmHead, PSilu,
-    PRope, PAttn, PPrep, PDraw, PStepNext, PFill, PPipelineCount
-  };
+  enum Pipeline { PEmbed = 0, PNorm, PGemv, PGemmF32, PGemmH2, PExtract, PLmHead, PSilu,
+                  PSiluDec, PRope, PAttn, PPrep, PDraw, PStepNext, PFill, PPipelineCount };
   id<MTLComputePipelineState> pipes[PPipelineCount] = {};
 
-  // argument tables: decode[layer*9 + k] and prefill[layer*19 + k]
-  enum DecTable {
-    DNorm1 = 0, DQkv, DRope, DAttn, DO, DNorm2, DGu, DSilu, DDown, DPerLayerCount
+  struct Binding {
+    uint32_t buf;
+    uint32_t offset;
   };
-  enum PreTable {
-    PNorm1 = 0, PGemQ, PRedQ, PGemK, PRedK, PGemV, PRedV, PRope2, PAttn2, PGemO,
-    PRedO, PNorm2, PGemGate, PRedGate, PGemUp, PRedUp, PSilu2, PGemDown, PRedDown,
-    PPerLayerCount
+  // One dispatch with its buffer bindings resolved at load time. Nothing here changes
+  // between steps, so a decode step is a fixed walk over these lists.
+  struct DispatchSpec {
+    int pipe = 0;
+    bool threads = false;   // dispatchThreads instead of dispatchThreadgroups
+    MTLSize grid{1, 1, 1};
+    MTLSize tg{1, 1, 1};
+    NSUInteger tgm0 = 0;
+    NSUInteger tgm1 = 0;
+    int cols_dim = 0;       // 1: grid.width, 2: grid.height follow the prefill columns
+    std::vector<Binding> binds;
   };
-  std::vector<id<MTL4ArgumentTable>> dec_tables;   // kLayers * DPerLayerCount
-  std::vector<id<MTL4ArgumentTable>> pre_tables;   // kLayers * PPerLayerCount
-  id<MTL4ArgumentTable> dec_embed = nil, dec_final = nil, dec_lm = nil, dec_prep = nil,
-                        dec_draw = nil, dec_fill = nil;
-  id<MTL4ArgumentTable> pre_embed = nil, pre_final = nil, pre_extract = nil,
-                        pre_lm = nil, pre_prep = nil, pre_draw = nil, pre_step = nil,
-                        dec_step_table = nil;
+  std::vector<int32_t> out_tokens_cache;
+  std::vector<DispatchSpec> dec_forward_specs;
+  std::vector<DispatchSpec> pre_chunk_specs;
+  std::vector<DispatchSpec> pre_tail_specs;
+  DispatchSpec dec_prep_spec, dec_draw_spec, dec_step_spec, pre_step_spec;
 
   // uniform slot bookkeeping
   uint32_t next_slot = 0;
@@ -581,7 +610,6 @@ struct TernaryLM::Impl {
            slot_norm_final_pre = 0, slot_lm_dec = 0, slot_lm_pre = 0, slot_extract = 0,
            slot_sample = 0, slot_draw_dec = 0, slot_draw_pre = 0, slot_step_dec = 0,
            slot_step_pre = 0, slot_fill = 0;
-  id<MTL4ComputeCommandEncoder> enc = nil;
 
   // step buffer regions
   static constexpr uint32_t kStepRegionBytes = 4096;
@@ -610,34 +638,47 @@ struct TernaryLM::Impl {
     return *reinterpret_cast<T*>(uniform_ptr(slot));
   }
 
-  size_t table_count = 0;
-  id<MTL4ArgumentTable> make_table(const std::vector<MTLGPUAddress>& addrs) {
-    MTL4ArgumentTableDescriptor* desc = [MTL4ArgumentTableDescriptor new];
-    desc.maxBufferBindCount = addrs.size();
-    desc.maxTextureBindCount = 0;
-    desc.initializeBindings = NO;
-    NSError* terr = nil;
-    id<MTL4ArgumentTable> table = [dev newArgumentTableWithDescriptor:desc error:&terr];
-    if (!table) {
-      throw std::runtime_error(std::string("failed to create argument table: ") +
-                               (terr ? [[terr localizedDescription] UTF8String] : "no error"));
+  Binding B(BufIndex b, uint32_t offset = 0) { return Binding{uint32_t(b), offset}; }
+
+  void encode_spec(const DispatchSpec& spec, int cols = 0) {
+    [enc setComputePipelineState:pipes[spec.pipe]];
+    for (size_t i = 0; i < spec.binds.size(); ++i) {
+      const Binding& b = spec.binds[i];
+      [enc setBuffer:bufs[b.buf] offset:b.offset atIndex:i];
     }
-    for (size_t i = 0; i < addrs.size(); ++i) {
-      [table setAddress:addrs[i] atIndex:i];
+    if (spec.tgm0) [enc setThreadgroupMemoryLength:spec.tgm0 atIndex:0];
+    if (spec.tgm1) [enc setThreadgroupMemoryLength:spec.tgm1 atIndex:1];
+    MTLSize grid = spec.grid;
+    if (cols > 0) {
+      if (spec.cols_dim == 1) grid.width = NSUInteger(cols);
+      else if (spec.cols_dim == 2) grid.height = NSUInteger(cols);
     }
-    ++table_count;
-    return table;
-  }
-  MTLGPUAddress addr(id<MTLBuffer> buf, uint32_t offset = 0) {
-    return [buf gpuAddress] + offset;
+    if (spec.threads) {
+      [enc dispatchThreads:grid threadsPerThreadgroup:spec.tg];
+    } else {
+      [enc dispatchThreadgroups:grid threadsPerThreadgroup:spec.tg];
+    }
   }
 
+  void begin_commands() {
+    if (current_cb) throw std::runtime_error("command buffer already open");
+    current_cb = [queue commandBuffer];
+    enc = [current_cb computeCommandEncoder];
+  }
+  // Waits for the submitted work: a batch is one command buffer and one sync.
   void sync() {
-    ++commit_value;
-    [queue signalEvent:event value:commit_value];
-    if (![event waitUntilSignaledValue:commit_value timeoutMS:120000]) {
-      throw std::runtime_error("GPU wait timed out");
+    if (!current_cb) return;
+    [enc endEncoding];
+    [current_cb commit];
+    [current_cb waitUntilCompleted];
+    if (current_cb.error) {
+      std::string msg = [[current_cb.error localizedDescription] UTF8String];
+      current_cb = nil;
+      enc = nil;
+      throw std::runtime_error("GPU command buffer failed: " + msg);
     }
+    current_cb = nil;
+    enc = nil;
   }
 
   void write_uniform(uint32_t slot, const void* data, size_t bytes) {
@@ -700,12 +741,14 @@ struct TernaryLM::Impl {
         plan.woff = words;
         plan.soff = scales;
         uint32_t kblocks = plan.k / 64u;
-        uint32_t rblocks = plan.rows / 128u;
-        uint32_t ksplit = std::max(1u, 256u / std::max(1u, rblocks));
-        while (ksplit > 1 && (kblocks % ksplit) != 0) ++ksplit;
-        while ((kblocks % ksplit) != 0) --ksplit;
-        plan.ksplit = std::max(1u, ksplit);
-        plan.chunk = kblocks / plan.ksplit;
+        // prefill GEMM: 64 rows per threadgroup (2 per lane), 8 warps splitting K in
+        // threadgroup memory, so K must divide into eight equal whole k-blocks
+        if (plan.rows % 32u || kblocks % 8u) {
+          throw std::runtime_error("tensor " + base + " does not fit the prefill GEMM: " +
+                                   std::to_string(plan.rows) + " rows, " +
+                                   std::to_string(kblocks) + " k-blocks");
+        }
+        plan.chunk = kblocks / 8u;
         words += (plan.rows * plan.k) / 16u;
         scales += plan.rows * groups ? uint32_t(plan.rows * groups) : 0;
         scales = uint32_t(scales);
@@ -732,15 +775,6 @@ struct TernaryLM::Impl {
     norm_off += 64;
     norm_elems = norm_off;
 
-    // partial scratch: three slots, sized by the largest (rows * kCols * ksplit)
-    uint32_t elems = 0;
-    for (const auto& layer : layers) {
-      for (const auto& plan : layer.lin) {
-        elems = std::max(elems, plan.rows * kCols * plan.ksplit);
-      }
-    }
-    partial_elems = elems;
-    partial_slots = 3;
   }
 
   uint32_t norm_elems = 0;
@@ -762,6 +796,7 @@ struct TernaryLM::Impl {
     act.v = take(size_t(kKvHeads) * kHeadDim * kCols * 4);
     act.attn = take(size_t(kHidden) * kCols * 4);
     act.attnc = take(size_t(kHidden) * 4);
+    act.atth = take(size_t(kHidden) * kCols * 2);
     act.gate = take(size_t(6144) * kCols * 4);
     act.up = take(size_t(6144) * kCols * 4);
     act.act = take(size_t(6144) * kCols * 4);
@@ -773,7 +808,6 @@ struct TernaryLM::Impl {
     act.cand_val = take(size_t(128) * 4);
     act.tokens = take(size_t(4097) * 4);
     act.speaker = take(size_t(kHidden) * 4);
-    for (int i = 0; i < 3; ++i) act.part[i] = take(size_t(partial_elems) * 4);
     act_bytes = off;
   }
   uint32_t act_bytes = 0;
@@ -782,17 +816,12 @@ struct TernaryLM::Impl {
   void load_dense(const std::map<std::string, SafetensorInfo>& tensors, const uint8_t* base);
   void unpack_all(const std::map<std::string, SafetensorInfo>& tensors, const uint8_t* base);
   void create_device();
+  void map_buffers();
   void create_pipelines();
-  void create_tables();
+  void build_specs();
   void write_static_uniforms();
 
   // -- encoding ------------------------------------------------------------
-  void encode_dispatch(Pipeline pipe, id<MTL4ArgumentTable> table, MTLSize grid,
-                       MTLSize tg, NSUInteger tgmem0 = 0, NSUInteger tgmem1 = 0);
-  void encode_threads(Pipeline pipe, id<MTL4ArgumentTable> table, NSUInteger count,
-                      NSUInteger tg_size, NSUInteger tgmem0 = 0, NSUInteger tgmem1 = 0);
-  void encode_layers_decode();
-  void encode_layers_prefill(int cols);
   void encode_forward_decode();
   std::vector<int32_t> generate_impl(int max_new_tokens, bool stop_on_end);
   void prefill_chunks(const std::vector<int32_t>& tokens, int base_pos, bool speaker_first,
@@ -806,7 +835,7 @@ struct TernaryLM::Impl {
 void TernaryLM::Impl::unpack_all(const std::map<std::string, SafetensorInfo>& tensors,
                                  const uint8_t* base) {
   uint32_t* wdst = static_cast<uint32_t*>([wbuf contents]);
-  float* sdst = static_cast<float*>([sbuf contents]);
+  uint16_t* sdst = static_cast<uint16_t*>([sbuf contents]);
   uint32_t total_tiles = 0;
   for (const auto& layer : layers)
     for (const auto& plan : layer.lin) total_tiles += (plan.rows / 128u) * (plan.k / 64u);
@@ -842,10 +871,7 @@ void TernaryLM::Impl::unpack_all(const std::map<std::string, SafetensorInfo>& te
                 wdst + plan.woff);
   });
 
-  // scales: transpose to [group][row] per tensor, bf16 -> fp32
-  uint32_t scale_jobs = 0;
-  for (const auto& layer : layers)
-    for (const auto& plan : layer.lin) scale_jobs += 1;
+  // scales: transpose to [group][row] per tensor, bf16 in and bf16 out
   parallel_for(kLayers * kLinearCount, [&](uint32_t idx) {
     int i = int(idx) / kLinearCount;
     int j = int(idx) % kLinearCount;
@@ -855,7 +881,6 @@ void TernaryLM::Impl::unpack_all(const std::map<std::string, SafetensorInfo>& te
     const uint16_t* src = reinterpret_cast<const uint16_t*>(base + info.begin);
     transpose_scales(src, plan.rows, plan.k / 128u, sdst + plan.soff);
   });
-  (void)scale_jobs;
 }
 
 void TernaryLM::Impl::load_dense(const std::map<std::string, SafetensorInfo>& tensors,
@@ -905,23 +930,26 @@ void TernaryLM::Impl::load_dense(const std::map<std::string, SafetensorInfo>& te
 void TernaryLM::Impl::create_device() {
   dev = MTLCreateSystemDefaultDevice();
   if (!dev) throw std::runtime_error("no Metal device");
-  queue = [dev newMTL4CommandQueue];
-  if (!queue) throw std::runtime_error("failed to create Metal 4 command queue");
-  alloc = [dev newCommandAllocator];
-  if (!alloc) throw std::runtime_error("failed to create Metal 4 command allocator");
-  event = [dev newSharedEvent];
-  if (!event) throw std::runtime_error("failed to create shared event");
+  queue = [dev newCommandQueue];
+  if (!queue) throw std::runtime_error("failed to create Metal command queue");
+}
+
+void TernaryLM::Impl::map_buffers() {
+  bufs[BufW] = wbuf;
+  bufs[BufS] = sbuf;
+  bufs[BufEmb] = embbuf;
+  bufs[BufLm] = lmbuf;
+  bufs[BufKv] = kvbuf;
+  bufs[BufAct] = actbuf;
+  bufs[BufNorm] = normbuf;
+  bufs[BufStep] = stepbuf;
+  bufs[BufU] = ubuf;
+  bufs[BufTok] = tokbuf;
+  bufs[BufState] = statebuf;
 }
 
 void TernaryLM::Impl::create_pipelines() {
   NSError* error = nil;
-  MTL4CompilerDescriptor* cdesc = [MTL4CompilerDescriptor new];
-  compiler = [dev newCompilerWithDescriptor:cdesc error:&error];
-  if (!compiler) {
-    throw std::runtime_error("failed to create Metal 4 compiler: " +
-                             std::string([[error localizedDescription] UTF8String]));
-  }
-  // libraries
   NSString* path = [NSString stringWithUTF8String:options.metallib.c_str()];
   if ([[path pathExtension] isEqualToString:@"metallib"]) {
     library = [dev newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];
@@ -935,11 +963,9 @@ void TernaryLM::Impl::create_pipelines() {
     std::string text((std::istreambuf_iterator<char>(src)), std::istreambuf_iterator<char>());
     MTLCompileOptions* copts = [MTLCompileOptions new];
     copts.fastMathEnabled = YES;
-    MTL4LibraryDescriptor* ldesc = [MTL4LibraryDescriptor new];
-    ldesc.source = [NSString stringWithUTF8String:text.c_str()];
-    ldesc.options = copts;
-    ldesc.name = @"kitten_lm";
-    library = [compiler newLibraryWithDescriptor:ldesc error:&error];
+    library = [dev newLibraryWithSource:[NSString stringWithUTF8String:text.c_str()]
+                                options:copts
+                                  error:&error];
     if (!library) {
       throw std::runtime_error("failed to compile Metal source: " +
                                std::string([[error localizedDescription] UTF8String]));
@@ -947,38 +973,19 @@ void TernaryLM::Impl::create_pipelines() {
   }
 
   const char* names[PPipelineCount] = {
-      "k_embed", "k_rmsnorm", "k_gemv", "k_gemm_f32", "k_gemm_h2", "k_reduce",
-      "k_extract_col", "k_lm_head", "k_silu_mul", "k_norm_rope_kv", "k_attn",
+      "k_embed", "k_rmsnorm", "k_gemv", "k_gemm_f32", "k_gemm_h2", "k_extract_col",
+      "k_lm_head", "k_silu_mul", "k_silu_mul_dec", "k_norm_rope_kv", "k_attn",
       "k_sample_prep", "k_sample_draw", "k_step_next", "k_fill"};
   for (int i = 0; i < PPipelineCount; ++i) {
-    MTL4LibraryFunctionDescriptor* fdesc = [MTL4LibraryFunctionDescriptor new];
-    NSString* fname = [NSString stringWithUTF8String:names[i]];
-    fdesc.name = fname;
-    fdesc.library = library;
-    MTL4ComputePipelineDescriptor* pdesc = [MTL4ComputePipelineDescriptor new];
-    pdesc.computeFunctionDescriptor = fdesc;
-    pdesc.maxTotalThreadsPerThreadgroup = 1024;
-    pdesc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+    id<MTLFunction> fn = [library newFunctionWithName:[NSString stringWithUTF8String:names[i]]];
+    if (!fn) throw std::runtime_error(std::string("Metal function missing: ") + names[i]);
     NSError* perr = nil;
-    pipes[i] = [compiler newComputePipelineStateWithDescriptor:pdesc
-                                           compilerTaskOptions:nil
-                                                         error:&perr];
+    pipes[i] = [dev newComputePipelineStateWithFunction:fn error:&perr];
     if (!pipes[i]) {
       throw std::runtime_error(std::string("failed to create pipeline ") + names[i] + ": " +
                                (perr ? [[perr localizedDescription] UTF8String] : "unknown"));
     }
   }
-
-  MTLResidencySetDescriptor* rdesc = [MTLResidencySetDescriptor new];
-  rdesc.label = @"kitten_lm";
-  rdesc.initialCapacity = 12;
-  residency = [dev newResidencySetWithDescriptor:rdesc error:nil];
-  for (id<MTLBuffer> buf : {wbuf, sbuf, embbuf, lmbuf, kvbuf, actbuf, normbuf, stepbuf,
-                            ubuf, tokbuf, statebuf}) {
-    [residency addAllocation:buf];
-  }
-  [residency commit];
-  [queue addResidencySet:residency];
 }
 
 // ---------------------------------------------------------------------------
@@ -996,11 +1003,10 @@ void TernaryLM::Impl::write_static_uniforms() {
     ls[i].gemv_down = uniform_slot();
     ls[i].rope = uniform_slot();
     ls[i].attn = uniform_slot();
+    ls[i].attn_dec = uniform_slot();
     ls[i].silu = uniform_slot();
-    for (int j = 0; j < kLinearCount; ++j) {
-      ls[i].gemm[j] = uniform_slot();
-      ls[i].reduce[j] = uniform_slot();
-    }
+    ls[i].silu_dec = uniform_slot();
+    for (int j = 0; j < kLinearCount; ++j) ls[i].gemm[j] = uniform_slot();
   }
   uint32_t u_norm_dec = uniform_slot();
   uint32_t u_norm_pre = uniform_slot();
@@ -1015,7 +1021,7 @@ void TernaryLM::Impl::write_static_uniforms() {
   uint32_t u_step = uniform_slot();
   uint32_t u_fill = uniform_slot();
 
-  UniformNorm norm_dec{kRmsEps, 1, 0, 0};
+  UniformNorm norm_dec{kRmsEps, 1, 1, 0};
   UniformNorm norm_pre{kRmsEps, kCols, 0, 0};
   write_uniform(u_norm_dec, &norm_dec, sizeof(norm_dec));
   write_uniform(u_norm_pre, &norm_pre, sizeof(norm_pre));
@@ -1036,8 +1042,8 @@ void TernaryLM::Impl::write_static_uniforms() {
 
   for (int i = 0; i < kLayers; ++i) {
     LayerPlan& layer = layers[i];
-    // rmsnorm is uniform-free besides eps; the same slot serves both norms per layer
-    for (int j = 0; j < 2; ++j) write_uniform(ls[i].norm_hidden[j], &norm_dec, sizeof(norm_dec));
+    // rmsnorm reads only eps and the decode flag: prefill slots carry the tile form
+    for (int j = 0; j < 2; ++j) write_uniform(ls[i].norm_hidden[j], &norm_pre, sizeof(norm_pre));
 
     const LinearPlan& q = layer.lin[kQ];
     const LinearPlan& k = layer.lin[kK];
@@ -1088,15 +1094,19 @@ void TernaryLM::Impl::write_static_uniforms() {
 
     UniformAttn attn{uint32_t(i), cap, 1.0f / std::sqrt(float(kHeadDim)), 0};
     write_uniform(ls[i].attn, &attn, sizeof(attn));
+    UniformAttn attn_dec = attn;
+    attn_dec.dec = 1;
+    write_uniform(ls[i].attn_dec, &attn_dec, sizeof(attn_dec));
 
     write_uniform(ls[i].silu, &silu, sizeof(silu));
+    write_uniform(ls[i].silu_dec, &silu, sizeof(silu));
 
     for (int j = 0; j < kLinearCount; ++j) {
       const LinearPlan& plan = layer.lin[j];
-      UniformGemm gemm{plan.rows, plan.k, plan.k / 64u, plan.chunk, plan.woff, plan.soff, 0, 0};
+      const uint32_t residual = (j == kO || j == kDown) ? 1u : 0u;
+      UniformGemm gemm{plan.rows, plan.k, plan.k / 64u, plan.chunk, plan.woff, plan.soff,
+                       residual, 0};
       write_uniform(ls[i].gemm[j], &gemm, sizeof(gemm));
-      UniformReduce reduce{plan.rows, plan.ksplit, (j == kO || j == kDown) ? 1u : 0u, 0};
-      write_uniform(ls[i].reduce[j], &reduce, sizeof(reduce));
     }
   }
   UniformFill fill{0, 0};
@@ -1123,156 +1133,374 @@ void TernaryLM::Impl::write_static_uniforms() {
   layer_slots = std::move(ls);
 }
 
-void TernaryLM::Impl::create_tables() {
-  const uint32_t W = act.x, XN = act.xn, XNH = act.xnh, XNC = act.xnc, Q = act.q,
-                 K = act.k, V = act.v, ATTN = act.attn, ATTN_C = act.attnc,
-                 GATE = act.gate, UP = act.up, ACT = act.act, ACTH = act.acth,
-                 ACTC = act.actc, XLAST = act.xlast, LOGITS = act.logits,
-                 CANDI = act.cand_idx, CANDV = act.cand_val, TOKENS = act.tokens,
-                 SPEAKER = act.speaker;
-  const uint32_t dec_step = dec_step_region;
-  const uint32_t pre_region = pre_step_region;
+void TernaryLM::Impl::build_specs() {
+  const uint32_t X = act.x, XN = act.xn, XNH = act.xnh, XNC = act.xnc, Q = act.q, KK = act.k,
+                 VV = act.v, ATTN = act.attn, ATTN_C = act.attnc, GATE = act.gate, UP = act.up,
+                 ACT = act.act, ACTH = act.acth, ACTC = act.actc, XLAST = act.xlast,
+                 LOGITS = act.logits, CANDI = act.cand_idx, CANDV = act.cand_val,
+                 TOKENS = act.tokens, SPEAKER = act.speaker;
+  const uint32_t dstep = dec_step_region;
+  const uint32_t pstep = pre_step_region;
 
-  auto norm_table = [&](uint32_t u, uint32_t x, uint32_t w, uint32_t y, uint32_t yh,
-                        uint32_t yc) {
-    return make_table({addr(ubuf, u * kUniformStride), addr(actbuf, x), addr(normbuf, w * 4),
-                       addr(actbuf, y), addr(actbuf, yh), addr(actbuf, yc)});
+  auto norm_spec = [&](uint32_t slot, uint32_t resid, uint32_t weight, int cols_dim) {
+    DispatchSpec sp;
+    sp.pipe = PNorm;
+    sp.grid = MTLSizeMake(1, 1, 1);
+    sp.tg = MTLSizeMake(256, 1, 1);
+    sp.tgm0 = 8 * sizeof(float);
+    sp.cols_dim = cols_dim;
+    sp.binds = {B(BufU, slot * kUniformStride), B(BufAct, resid), B(BufNorm, weight * 4),
+                B(BufAct, XN), B(BufAct, XNH), B(BufAct, XNC)};
+    return sp;
+  };
+  auto embed_spec = [&](uint32_t slot, uint32_t region) {
+    DispatchSpec sp;
+    sp.pipe = PEmbed;
+    sp.threads = true;
+    sp.grid = MTLSizeMake(size_t(kHidden) * kCols, 1, 1);
+    sp.tg = MTLSizeMake(256, 1, 1);
+    sp.binds = {B(BufU, slot * kUniformStride), B(BufEmb), B(BufAct, SPEAKER),
+                B(BufAct, X), B(BufAct, TOKENS), B(BufTok), B(BufStep, region)};
+    return sp;
+  };
+  auto gemv_spec = [&](uint32_t slot, uint32_t rows_total, uint32_t x, uint32_t o0, uint32_t o1,
+                       uint32_t o2) {
+    DispatchSpec sp;
+    sp.pipe = PGemv;
+    sp.grid = MTLSizeMake(rows_total / 32u, 1, 1);
+    sp.tg = MTLSizeMake(256, 1, 1);
+    sp.tgm0 = 256 * sizeof(float);   // warp partials
+    sp.binds = {B(BufU, slot * kUniformStride), B(BufW), B(BufS), B(BufAct, x), B(BufAct, o0),
+                B(BufAct, o1), B(BufAct, o2)};
+    return sp;
+  };
+  auto rope_spec = [&](int layer, uint32_t region) {
+    DispatchSpec sp;
+    sp.pipe = PRope;
+    sp.grid = MTLSizeMake(6, 1, 1);
+    sp.tg = MTLSizeMake(128, 1, 1);
+    sp.tgm0 = 4 * kHeadDim * sizeof(float);
+    sp.cols_dim = 2;
+    sp.binds = {B(BufU, layer_slots[layer].rope * kUniformStride), B(BufAct, Q), B(BufAct, KK),
+                B(BufAct, VV), B(BufNorm, layers[layer].qnorm * 4),
+                B(BufNorm, layers[layer].knorm * 4), B(BufKv), B(BufNorm, freqs_off * 4),
+                B(BufStep, region)};
+    return sp;
+  };
+  auto attn_spec = [&](int layer, uint32_t region, bool dec = false) {
+    DispatchSpec sp;
+    sp.pipe = PAttn;
+    sp.grid = MTLSizeMake(16, 1, 1);
+    sp.tg = MTLSizeMake(32, 1, 1);
+    sp.cols_dim = 2;
+    sp.binds = {B(BufU, (dec ? layer_slots[layer].attn_dec : layer_slots[layer].attn) *
+                          kUniformStride), B(BufAct, Q), B(BufKv),
+                B(BufAct, ATTN), B(BufAct, ATTN_C), B(BufStep, region),
+                B(BufAct, act.atth)};
+    return sp;
+  };
+  auto silu_spec = [&](bool dec = false) {
+    DispatchSpec sp;
+    sp.pipe = dec ? PSiluDec : PSilu;
+    sp.threads = true;
+    sp.grid = dec ? MTLSizeMake(size_t(6144), 1, 1) : MTLSizeMake(size_t(6144) * kCols, 1, 1);
+    sp.tg = MTLSizeMake(256, 1, 1);
+    if (dec) {
+      // k_silu_mul_dec publishes only the compact column-0 vector
+      sp.binds = {B(BufU, layer_slots[0].silu_dec * kUniformStride), B(BufAct, GATE),
+                  B(BufAct, UP), B(BufAct, ACTC)};
+    } else {
+      sp.binds = {B(BufU, layer_slots[0].silu * kUniformStride), B(BufAct, GATE),
+                  B(BufAct, UP), B(BufAct, ACT), B(BufAct, ACTH), B(BufAct, ACTC)};
+    }
+    return sp;
+  };
+  // Prefill GEMM: one dispatch per matrix. `xf`/`xh` are the fp32 and fp16 activation
+  // tiles (the fp32 one only for exact mode), `out` the result, `residual` the stream
+  // added when the matrix is o_proj or down_proj.
+  auto gemm_spec = [&](int layer, int lin, uint32_t out, uint32_t region, uint32_t xf,
+                       uint32_t xh) {
+    const LinearPlan& plan = layers[layer].lin[lin];
+    DispatchSpec sp;
+    sp.pipe = options.exact_prefill ? PGemmF32 : PGemmH2;
+    sp.grid = MTLSizeMake(plan.rows / 32u, 1, 1);
+    sp.tg = MTLSizeMake(256, 1, 1);
+    sp.tgm0 = size_t(32) * kCols * sizeof(float);   // K-split reduction tile
+    sp.binds = {B(BufU, layer_slots[layer].gemm[lin] * kUniformStride), B(BufW), B(BufS),
+                B(BufAct, xf), B(BufAct, xh), B(BufAct, out), B(BufAct, X),
+                B(BufStep, region)};
+    return sp;
   };
 
-  dec_embed = make_table({addr(ubuf, slot_embed_dec * kUniformStride), addr(embbuf),
-                          addr(actbuf, SPEAKER), addr(actbuf, act.x), addr(actbuf, TOKENS),
-                          addr(tokbuf), addr(stepbuf, dec_step)});
-  pre_embed = make_table({addr(ubuf, slot_embed_pre * kUniformStride), addr(embbuf),
-                          addr(actbuf, SPEAKER), addr(actbuf, act.x), addr(actbuf, TOKENS),
-                          addr(tokbuf), addr(stepbuf, pre_region)});
-  dec_final = norm_table(slot_norm_dec, act.x, norm_final, XN, XNH, XNC);
-  pre_final = norm_table(slot_norm_final_pre, act.x, norm_final, XN, XNH, XNC);
-  dec_lm = make_table({addr(ubuf, slot_lm_dec * kUniformStride), addr(actbuf, XNC),
-                       addr(lmbuf), addr(actbuf, LOGITS)});
-  pre_lm = make_table({addr(ubuf, slot_lm_pre * kUniformStride), addr(actbuf, XLAST),
-                       addr(lmbuf), addr(actbuf, LOGITS)});
-  pre_extract = make_table({addr(ubuf, slot_extract * kUniformStride), addr(actbuf, XN),
-                            addr(actbuf, XLAST)});
-  dec_prep = make_table({addr(ubuf, slot_sample * kUniformStride), addr(actbuf, LOGITS),
-                         addr(statebuf), addr(actbuf, CANDI), addr(actbuf, CANDV),
-                         addr(statebuf, 1024)});
-  pre_prep = dec_prep;
-  dec_draw = make_table({addr(ubuf, slot_draw_dec * kUniformStride), addr(actbuf, CANDI),
-                         addr(actbuf, CANDV), addr(statebuf), addr(actbuf, TOKENS)});
-  pre_draw = make_table({addr(ubuf, slot_draw_pre * kUniformStride), addr(actbuf, CANDI),
-                         addr(actbuf, CANDV), addr(statebuf), addr(actbuf, TOKENS)});
-  pre_step = make_table({addr(ubuf, slot_step_pre * kUniformStride), addr(stepbuf, pre_region)});
-  dec_step_table =
-      make_table({addr(ubuf, slot_step_dec * kUniformStride), addr(stepbuf, dec_step)});
-  dec_fill = make_table({addr(ubuf, slot_fill * kUniformStride), addr(statebuf)});
+  const UniformGemv& qkv = uniform<UniformGemv>(layer_slots[0].gemv_qkv);
+  const uint32_t qkv_rows = qkv.rows[0] + qkv.rows[1] + qkv.rows[2];
 
-  dec_tables.assign(size_t(kLayers) * DPerLayerCount, nil);
-  pre_tables.assign(size_t(kLayers) * PPerLayerCount, nil);
+  // ---- decode: one token, one column
+  dec_forward_specs.clear();
+  dec_forward_specs.push_back(embed_spec(slot_embed_dec, dstep));
   for (int i = 0; i < kLayers; ++i) {
-    const LayerPlan& layer = layers[i];
-    const LayerSlots& s = layer_slots[i];
-    auto& d = dec_tables;
-    d[i * DPerLayerCount + DNorm1] =
-        norm_table(s.norm_hidden[0], act.x, layer.norm_in, XN, XNH, XNC);
-    d[i * DPerLayerCount + DQkv] =
-        make_table({addr(ubuf, s.gemv_qkv * kUniformStride), addr(wbuf), addr(sbuf),
-                    addr(actbuf, XNC), addr(actbuf, Q), addr(actbuf, K), addr(actbuf, V)});
-    d[i * DPerLayerCount + DRope] =
-        make_table({addr(ubuf, s.rope * kUniformStride), addr(actbuf, Q), addr(actbuf, K),
-                    addr(actbuf, V), addr(normbuf, layer.qnorm * 4),
-                    addr(normbuf, layer.knorm * 4), addr(kvbuf), addr(normbuf, freqs_off * 4),
-                    addr(stepbuf, dec_step)});
-    d[i * DPerLayerCount + DAttn] =
-        make_table({addr(ubuf, s.attn * kUniformStride), addr(actbuf, Q), addr(kvbuf),
-                    addr(actbuf, ATTN), addr(actbuf, ATTN_C), addr(stepbuf, dec_step)});
-    d[i * DPerLayerCount + DO] =
-        make_table({addr(ubuf, s.gemv_o * kUniformStride), addr(wbuf), addr(sbuf),
-                    addr(actbuf, ATTN_C), addr(actbuf, act.x), addr(actbuf, act.x),
-                    addr(actbuf, act.x)});
-    d[i * DPerLayerCount + DNorm2] =
-        norm_table(s.norm_hidden[1], act.x, layer.norm_post, XN, XNH, XNC);
-    d[i * DPerLayerCount + DGu] =
-        make_table({addr(ubuf, s.gemv_gu * kUniformStride), addr(wbuf), addr(sbuf),
-                    addr(actbuf, XNC), addr(actbuf, GATE), addr(actbuf, UP), addr(actbuf, UP)});
-    d[i * DPerLayerCount + DSilu] =
-        make_table({addr(ubuf, s.silu * kUniformStride), addr(actbuf, GATE), addr(actbuf, UP),
-                    addr(actbuf, ACT), addr(actbuf, ACTH), addr(actbuf, ACTC)});
-    d[i * DPerLayerCount + DDown] =
-        make_table({addr(ubuf, s.gemv_down * kUniformStride), addr(wbuf), addr(sbuf),
-                    addr(actbuf, ACTC), addr(actbuf, act.x), addr(actbuf, act.x),
-                    addr(actbuf, act.x)});
+    dec_forward_specs.push_back(norm_spec(slot_norm_dec, X, layers[i].norm_in, 0));
+    dec_forward_specs.push_back(gemv_spec(layer_slots[i].gemv_qkv, qkv_rows, XNC, Q, KK, VV));
+    dec_forward_specs.push_back(rope_spec(i, dstep));
+    dec_forward_specs.push_back(attn_spec(i, dstep, true));
+    dec_forward_specs.push_back(
+        gemv_spec(layer_slots[i].gemv_o, layers[i].lin[kO].rows, ATTN_C, X, X, X));
+    dec_forward_specs.push_back(norm_spec(slot_norm_dec, X, layers[i].norm_post, 0));
+    dec_forward_specs.push_back(
+        gemv_spec(layer_slots[i].gemv_gu, 2u * 6144u, XNC, GATE, UP, UP));
+    dec_forward_specs.push_back(silu_spec(true));
+    dec_forward_specs.push_back(
+        gemv_spec(layer_slots[i].gemv_down, layers[i].lin[kDown].rows, ACTC, X, X, X));
+  }
+  dec_forward_specs.push_back(norm_spec(slot_norm_dec, X, norm_final, 0));
+  {
+    DispatchSpec sp;
+    sp.pipe = PLmHead;
+    sp.grid = MTLSizeMake((kSliceRows + 31) / 32, 1, 1);
+    sp.tg = MTLSizeMake(256, 1, 1);
+    sp.tgm0 = 256 * sizeof(float);
+    sp.binds = {B(BufU, slot_lm_dec * kUniformStride), B(BufAct, XNC), B(BufLm),
+                B(BufAct, LOGITS)};
+    dec_forward_specs.push_back(sp);
+  }
+  {
+    DispatchSpec sp;
+    sp.pipe = PPrep;
+    sp.grid = MTLSizeMake(1, 1, 1);
+    sp.tg = MTLSizeMake(512, 1, 1);
+    sp.tgm0 = 32 * sizeof(uint32_t);
+    sp.binds = {B(BufU, slot_sample * kUniformStride), B(BufAct, LOGITS), B(BufState),
+                B(BufAct, CANDI), B(BufAct, CANDV), B(BufState, 1024)};
+    dec_prep_spec = sp;
+    DispatchSpec dw;
+    dw.pipe = PDraw;
+    dw.grid = MTLSizeMake(1, 1, 1);
+    dw.tg = MTLSizeMake(128, 1, 1);
+    dw.tgm0 = 128 * sizeof(float);
+    dw.tgm1 = 128 * sizeof(uint32_t);
+    dw.binds = {B(BufU, slot_draw_dec * kUniformStride), B(BufAct, CANDI), B(BufAct, CANDV),
+                B(BufState), B(BufAct, TOKENS)};
+    dec_draw_spec = dw;
+    DispatchSpec st;
+    st.pipe = PStepNext;
+    st.threads = true;
+    st.grid = MTLSizeMake(1, 1, 1);
+    st.tg = MTLSizeMake(1, 1, 1);
+    st.binds = {B(BufU, slot_step_dec * kUniformStride), B(BufStep, dstep)};
+    dec_step_spec = st;
+    DispatchSpec pst = st;
+    pst.binds = {B(BufU, slot_step_pre * kUniformStride), B(BufStep, pstep)};
+    pre_step_spec = pst;
+  }
 
-    auto& p = pre_tables;
-    auto gemm_table = [&](uint32_t slot, uint32_t part_off) {
-      return make_table({addr(ubuf, slot * kUniformStride), addr(wbuf), addr(sbuf),
-                         addr(actbuf, XNH), addr(actbuf, part_off), addr(stepbuf, pre_region)});
-    };
-    auto reduce_table = [&](uint32_t slot, uint32_t part_off, uint32_t out_off,
-                            bool residual) {
-      return make_table({addr(ubuf, slot * kUniformStride), addr(actbuf, part_off),
-                         addr(actbuf, out_off),
-                         addr(actbuf, residual ? uint32_t(act.x) : uint32_t(act.x))});
-    };
-    auto gemm_table_f32 = [&](uint32_t slot, uint32_t part_off) {
-      return make_table({addr(ubuf, slot * kUniformStride), addr(wbuf), addr(sbuf),
-                         addr(actbuf, XN), addr(actbuf, part_off), addr(stepbuf, pre_region)});
-    };
-    (void)gemm_table_f32;
+  // ---- prefill: up to 16 columns per chunk
+  pre_chunk_specs.clear();
+  pre_chunk_specs.push_back(embed_spec(slot_embed_pre, pstep));
+  for (int i = 0; i < kLayers; ++i) {
+    pre_chunk_specs.push_back(norm_spec(slot_norm_pre, X, layers[i].norm_in, 1));
+    const uint32_t kNormIn = options.exact_prefill ? XN : XNH;
+    const uint32_t kAttnIn = options.exact_prefill ? ATTN : act.atth;
+    const uint32_t kActIn = options.exact_prefill ? ACT : ACTH;
+    pre_chunk_specs.push_back(gemm_spec(i, kQ, Q, pstep, XN, kNormIn));
+    pre_chunk_specs.push_back(gemm_spec(i, kK, KK, pstep, XN, kNormIn));
+    pre_chunk_specs.push_back(gemm_spec(i, kV, VV, pstep, XN, kNormIn));
+    pre_chunk_specs.push_back(rope_spec(i, pstep));
+    pre_chunk_specs.push_back(attn_spec(i, pstep, false));
+    pre_chunk_specs.push_back(gemm_spec(i, kO, X, pstep, ATTN, kAttnIn));
+    pre_chunk_specs.push_back(norm_spec(slot_norm_pre, X, layers[i].norm_post, 1));
+    pre_chunk_specs.push_back(gemm_spec(i, kGate, GATE, pstep, XN, kNormIn));
+    pre_chunk_specs.push_back(gemm_spec(i, kUp, UP, pstep, XN, kNormIn));
+    pre_chunk_specs.push_back(silu_spec(false));
+    pre_chunk_specs.push_back(gemm_spec(i, kDown, X, pstep, ACT, kActIn));
+  }
+  pre_chunk_specs.push_back(pre_step_spec);
 
-    p[i * PPerLayerCount + PNorm1] =
-        norm_table(s.norm_hidden[0], act.x, layer.norm_in, XN, XNH, XNC);
-    p[i * PPerLayerCount + PGemQ] = gemm_table(s.gemm[kQ], act.part[0]);
-    p[i * PPerLayerCount + PRedQ] = reduce_table(s.reduce[kQ], act.part[0], Q, false);
-    p[i * PPerLayerCount + PGemK] = gemm_table(s.gemm[kK], act.part[1]);
-    p[i * PPerLayerCount + PRedK] = reduce_table(s.reduce[kK], act.part[1], K, false);
-    p[i * PPerLayerCount + PGemV] = gemm_table(s.gemm[kV], act.part[2]);
-    p[i * PPerLayerCount + PRedV] = reduce_table(s.reduce[kV], act.part[2], V, false);
-    p[i * PPerLayerCount + PRope2] =
-        make_table({addr(ubuf, s.rope * kUniformStride), addr(actbuf, Q), addr(actbuf, K),
-                    addr(actbuf, V), addr(normbuf, layer.qnorm * 4),
-                    addr(normbuf, layer.knorm * 4), addr(kvbuf), addr(normbuf, freqs_off * 4),
-                    addr(stepbuf, pre_region)});
-    p[i * PPerLayerCount + PAttn2] =
-        make_table({addr(ubuf, s.attn * kUniformStride), addr(actbuf, Q), addr(kvbuf),
-                    addr(actbuf, ATTN), addr(actbuf, ATTN_C), addr(stepbuf, pre_region)});
-    p[i * PPerLayerCount + PGemO] = gemm_table(s.gemm[kO], act.part[0]);
-    p[i * PPerLayerCount + PRedO] = reduce_table(s.reduce[kO], act.part[0], act.x, true);
-    p[i * PPerLayerCount + PNorm2] =
-        norm_table(s.norm_hidden[1], act.x, layer.norm_post, XN, XNH, XNC);
-    p[i * PPerLayerCount + PGemGate] = gemm_table(s.gemm[kGate], act.part[0]);
-    p[i * PPerLayerCount + PRedGate] = reduce_table(s.reduce[kGate], act.part[0], GATE, false);
-    p[i * PPerLayerCount + PGemUp] = gemm_table(s.gemm[kUp], act.part[1]);
-    p[i * PPerLayerCount + PRedUp] = reduce_table(s.reduce[kUp], act.part[1], UP, false);
-    p[i * PPerLayerCount + PSilu2] = d[i * DPerLayerCount + DSilu];
-    p[i * PPerLayerCount + PGemDown] = gemm_table(s.gemm[kDown], act.part[0]);
-    p[i * PPerLayerCount + PRedDown] = reduce_table(s.reduce[kDown], act.part[0], act.x, true);
+  pre_tail_specs.clear();
+  pre_tail_specs.push_back(norm_spec(slot_norm_final_pre, X, norm_final, 1));
+  {
+    DispatchSpec sp;
+    sp.pipe = PExtract;
+    sp.threads = true;
+    sp.grid = MTLSizeMake(size_t(kHidden), 1, 1);
+    sp.tg = MTLSizeMake(256, 1, 1);
+    sp.binds = {B(BufU, slot_extract * kUniformStride), B(BufAct, XN), B(BufAct, XLAST)};
+    pre_tail_specs.push_back(sp);
+  }
+  {
+    DispatchSpec sp;
+    sp.pipe = PLmHead;
+    sp.grid = MTLSizeMake((kSliceRows + 31) / 32, 1, 1);
+    sp.tg = MTLSizeMake(256, 1, 1);
+    sp.tgm0 = 256 * sizeof(float);
+    sp.binds = {B(BufU, slot_lm_pre * kUniformStride), B(BufAct, XLAST), B(BufLm),
+                B(BufAct, LOGITS)};
+    pre_tail_specs.push_back(sp);
   }
 }
-
 
 // ---------------------------------------------------------------------------
 // dispatch encoding
 
-void TernaryLM::Impl::encode_dispatch(Pipeline pipe, id<MTL4ArgumentTable> table, MTLSize grid,
-                                      MTLSize tg, NSUInteger tgmem0, NSUInteger tgmem1) {
-  [enc setComputePipelineState:pipes[pipe]];
-  [enc setArgumentTable:table];
-  if (tgmem0) [enc setThreadgroupMemoryLength:tgmem0 atIndex:0];
-  if (tgmem1) [enc setThreadgroupMemoryLength:tgmem1 atIndex:1];
-  [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-}
-
-void TernaryLM::Impl::encode_threads(Pipeline pipe, id<MTL4ArgumentTable> table, NSUInteger count,
-                                     NSUInteger tg_size, NSUInteger tgmem0, NSUInteger tgmem1) {
-  [enc setComputePipelineState:pipes[pipe]];
-  [enc setArgumentTable:table];
-  if (tgmem0) [enc setThreadgroupMemoryLength:tgmem0 atIndex:0];
-  if (tgmem1) [enc setThreadgroupMemoryLength:tgmem1 atIndex:1];
-  [enc dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg_size, 1, 1)];
+void TernaryLM::Impl::encode_forward_decode() {
+  for (const DispatchSpec& spec : dec_forward_specs) encode_spec(spec);
 }
 
 // ---------------------------------------------------------------------------
-// decoding
+// prefill
+
+void TernaryLM::Impl::prefill_chunks(const std::vector<int32_t>& tokens, int base_pos,
+                                     bool speaker_first, bool need_logits) {
+  if (tokens.empty()) return;
+  uint32_t* pre = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>([stepbuf contents]) +
+                                             pre_step_region);
+  uint32_t* tok = static_cast<uint32_t*>([tokbuf contents]);
+  pre[kStepIndex] = 0;
+  size_t off = 0;
+  uint32_t chunk = 0;
+  int last_cols = 0;
+  while (off < tokens.size()) {
+    if (chunk >= tokbuf_capacity) throw std::runtime_error("prefill chunk capacity exceeded");
+    int n = int(std::min<size_t>(kCols, tokens.size() - off));
+    int cols = (n + 3) & ~3;
+    pre[kStepPos + chunk] = uint32_t(base_pos + int(off));
+    pre[kStepCols + chunk] = uint32_t(cols);
+    pre[kStepCount + chunk] = uint32_t(n);
+    pre[kStepSpeaker + chunk] = (speaker_first && off == 0) ? 1u : 0u;
+    for (int i = 0; i < n; ++i) tok[chunk * kCols + i] = uint32_t(tokens[off + i]);
+    last_cols = cols;
+    ++chunk;
+    off += size_t(n);
+  }
+
+  begin_commands();
+  off = 0;
+  while (off < tokens.size()) {
+    int n = int(std::min<size_t>(kCols, tokens.size() - off));
+    int cols = (n + 3) & ~3;
+    for (const DispatchSpec& spec : pre_chunk_specs) encode_spec(spec, cols);
+    off += size_t(n);
+  }
+  if (need_logits) {
+    size_t last_n = tokens.size() % size_t(kCols);
+    int final_tokens = last_n == 0 ? kCols : int(last_n);
+    // a reference: assigning to a copy here would leave the GPU reading column 0
+    UniformExtract& ex = uniform<UniformExtract>(slot_extract);
+    ex.col = uint32_t(final_tokens - 1);
+    for (const DispatchSpec& spec : pre_tail_specs) encode_spec(spec, last_cols);
+  }
+  sync();
+}
+
+// ---------------------------------------------------------------------------
+// public API
+
+TernaryLM::TernaryLM() : impl_(new Impl()) {}
+TernaryLM::~TernaryLM() = default;
+
+void TernaryLM::load(const std::string& checkpoint_path) {
+  Options defaults;
+  load(checkpoint_path, defaults);
+}
+
+void TernaryLM::load(const std::string& checkpoint_path, const Options& options) {
+  impl_->options = options;
+  const double t0 = now_ms();
+  impl_->create_device();
+
+  // ---- map the checkpoint and read its header
+  MappedFile file;
+  {
+    int fd = ::open(checkpoint_path.c_str(), O_RDONLY);
+    if (fd < 0) throw std::runtime_error("cannot open checkpoint: " + checkpoint_path);
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) throw std::runtime_error("cannot stat checkpoint");
+    void* mapped = ::mmap(nullptr, size_t(st.st_size), PROT_READ, MAP_SHARED, fd, 0);
+    ::close(fd);
+    if (mapped == MAP_FAILED) throw std::runtime_error("cannot map checkpoint");
+    file.data = static_cast<const uint8_t*>(mapped);
+    file.size = size_t(st.st_size);
+  }
+  if (file.size < 9) throw std::runtime_error("checkpoint is too small");
+  uint64_t header_len = 0;
+  std::memcpy(&header_len, file.data, 8);
+  if (header_len > 64u * 1024u * 1024u || 8 + header_len > file.size) {
+    throw std::runtime_error("checkpoint header is implausible");
+  }
+  std::string header(reinterpret_cast<const char*>(file.data + 8), size_t(header_len));
+  std::string err;
+  auto header_json = vt::Json::parse(header, err);
+  if (!header_json) throw std::runtime_error("safetensors header: " + err);
+  const vt::Json& meta = (*header_json)["__metadata__"];
+  if (meta["format"].str != "kittenml-ternary-1.58") {
+    throw std::runtime_error("checkpoint is not the packed ternary format: " +
+                             meta["format"].str);
+  }
+  if (meta["group_size"].str != "128") {
+    throw std::runtime_error("unsupported ternary group size: " + meta["group_size"].str);
+  }
+  auto tensors = impl_->parse_header(header);
+  const uint8_t* data = file.data + 8 + header_len;
+  const bool trace = options.verbose;
+  auto mark = [&](const char* what, double t) {
+    if (trace) std::fprintf(stderr, "[load] %-12s %7.1f ms\n", what, t);
+  };
+  double tp = now_ms();
+
+  impl_->build_plans(tensors);
+  impl_->layout_activations();
+  mark("plans", now_ms() - tp);
+  tp = now_ms();
+
+  auto make_buffer = [&](size_t bytes, const char* label) {
+    id<MTLBuffer> buf = [impl_->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!buf) throw std::runtime_error(std::string("failed to allocate ") + label);
+    buf.label = [NSString stringWithUTF8String:label];
+    return buf;
+  };
+  impl_->kvbuf = make_buffer(size_t(kLayers) * 16 * options.kv_capacity * kHeadDim * 4, "kv");
+  impl_->wbuf = make_buffer(size_t(impl_->total_words) * 4, "weights");
+  impl_->sbuf = make_buffer(size_t(impl_->total_scales) * 2, "scales");
+  impl_->embbuf = make_buffer(size_t(kVocab) * kHidden * 2, "embed");
+  impl_->lmbuf = make_buffer(size_t(kSliceRows) * kHidden * 2, "lm_head_slice");
+  impl_->actbuf = make_buffer(impl_->act_bytes, "activations");
+  impl_->normbuf = make_buffer(size_t(impl_->norm_elems) * 4, "norms");
+  impl_->stepbuf = make_buffer(2 * size_t(Impl::kStepRegionBytes), "steps");
+  impl_->tokbuf = make_buffer(size_t(impl_->tokbuf_capacity) * kCols * 4, "tokens_in");
+  impl_->statebuf = make_buffer(2048, "sampling_state");
+  impl_->ubuf = make_buffer(1024 * 1024, "uniforms");
+  impl_->map_buffers();
+  mark("buffers", now_ms() - tp);
+  tp = now_ms();
+
+  impl_->unpack_all(tensors, data);
+  mark("unpack", now_ms() - tp);
+  tp = now_ms();
+  impl_->load_dense(tensors, data);
+  mark("dense", now_ms() - tp);
+  tp = now_ms();
+
+  impl_->create_pipelines();
+  mark("pipelines", now_ms() - tp);
+  tp = now_ms();
+  impl_->write_static_uniforms();
+  impl_->build_specs();
+  mark("specs", now_ms() - tp);
+
+  impl_->loaded = true;
+  impl_->timings.load_ms = now_ms() - t0;
+  file.release();
+  if (options.verbose) {
+    std::fprintf(stderr,
+                 "[kitten-lm] %.1f MB packed ternary + %.1f MB scales + %.1f MB lm_head slice, "
+                 "load %.0f ms\n",
+                 double(impl_->total_words) * 4.0 / 1e6,
+                 double(impl_->total_scales) * 2.0 / 1e6,
+                 double(kSliceRows) * kHidden * 2 / 1e6, impl_->timings.load_ms);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// sampling uniforms and decode loop
 
 void TernaryLM::Impl::prepare_sampling_uniforms() {
   UniformSample sample{};
@@ -1304,248 +1532,66 @@ void TernaryLM::Impl::prepare_sampling_uniforms() {
   write_uniform(slot_draw_pre, &draw, sizeof(draw));
 }
 
-void TernaryLM::Impl::encode_layers_decode() {
-  for (int i = 0; i < kLayers; ++i) {
-    const LayerPlan& layer = layers[i];
-    const uint32_t base = uint32_t(i * DPerLayerCount);
-    encode_dispatch(PNorm, dec_tables[base + DNorm1], MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1),
-                    8 * sizeof(float));
-    {
-      // fused q/k/v GEMV over 2048 + 1024 + 1024 rows
-      const UniformGemv& u = uniform<UniformGemv>(layer_slots[i].gemv_qkv);
-      uint32_t total = u.rows[0] + u.rows[1] + u.rows[2];
-      encode_dispatch(PGemv, dec_tables[base + DQkv], MTLSizeMake(total / 32, 1, 1),
-                      MTLSizeMake(256, 1, 1), 256 * sizeof(float));
+std::vector<int32_t> TernaryLM::Impl::generate_impl(int max_new_tokens, bool stop_on_end) {
+  if (!prefilled) throw std::runtime_error("prefill a segment before decoding");
+  prepare_sampling_uniforms();
+  const int batch_max = 256;
+  int produced = 0;
+  double decode_ms = 0.0;
+  int decode_steps = 0;
+  uint32_t* tokens =
+      reinterpret_cast<uint32_t*>(static_cast<uint8_t*>([actbuf contents]) + act.tokens);
+  uint32_t* st = static_cast<uint32_t*>([statebuf contents]);
+
+  while (produced < max_new_tokens) {
+    const int n = std::min(batch_max, max_new_tokens - produced);
+    if (n <= 0) break;
+    uint32_t* pre = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>([stepbuf contents]) +
+                                               dec_step_region);
+    pre[kStepIndex] = 0;
+    for (int i = 0; i < n; ++i) {
+      pre[kStepPos + i] = uint32_t(position + i);
+      pre[kStepCols + i] = 1;
+      pre[kStepCount + i] = 1;
+      pre[kStepSpeaker + i] = 0;
     }
-    encode_dispatch(PRope, dec_tables[base + DRope], MTLSizeMake(6, 1, 1), MTLSizeMake(128, 1, 1));
-    encode_dispatch(PAttn, dec_tables[base + DAttn], MTLSizeMake(16, 1, 1), MTLSizeMake(32, 1, 1));
-    encode_dispatch(PGemv, dec_tables[base + DO], MTLSizeMake(layer.lin[kO].rows / 32, 1, 1),
-                    MTLSizeMake(256, 1, 1), 256 * sizeof(float));
-    encode_dispatch(PNorm, dec_tables[base + DNorm2], MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1),
-                    8 * sizeof(float));
-    encode_dispatch(PGemv, dec_tables[base + DGu], MTLSizeMake(2 * 6144 / 32, 1, 1),
-                    MTLSizeMake(256, 1, 1), 256 * sizeof(float));
-    encode_threads(PSilu, dec_tables[base + DSilu], size_t(6144) * kCols, 256);
-    encode_dispatch(PGemv, dec_tables[base + DDown],
-                    MTLSizeMake(layer.lin[kDown].rows / 32, 1, 1), MTLSizeMake(256, 1, 1),
-                    256 * sizeof(float));
+    const double t0 = now_ms();
+    begin_commands();
+    for (int i = 0; i < n; ++i) {
+      encode_spec(dec_prep_spec);
+      encode_spec(dec_draw_spec);
+      encode_forward_decode();
+      encode_spec(dec_step_spec);
+    }
+    sync();
+    const double elapsed = now_ms() - t0;
+    decode_ms += elapsed;
+    decode_steps += n;
+    position += n;
+    produced += n;
+    for (int i = 0; i < n; ++i) {
+      int index = decode_steps - n + i;
+      if (index < 4096) out_tokens_cache.push_back(int32_t(tokens[1 + index]));
+    }
+    if (stop_on_end && st[kStateStop]) break;
   }
-}
-
-void TernaryLM::Impl::encode_forward_decode() {
-  encode_threads(PEmbed, dec_embed, size_t(kHidden) * kCols, 256);
-  encode_layers_decode();
-  encode_dispatch(PNorm, dec_final, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1),
-                  8 * sizeof(float));
-  encode_dispatch(PLmHead, dec_lm, MTLSizeMake((kSliceRows + 31) / 32, 1, 1),
-                  MTLSizeMake(256, 1, 1), 256 * sizeof(float));
-}
-
-// ---------------------------------------------------------------------------
-// prefill
-
-void TernaryLM::Impl::encode_layers_prefill(int cols) {
-  const bool exact = options.exact_prefill;
-  for (int i = 0; i < kLayers; ++i) {
-    const LayerPlan& layer = layers[i];
-    const uint32_t base = uint32_t(i * PPerLayerCount);
-    encode_dispatch(PNorm, pre_tables[base + PNorm1], MTLSizeMake(cols, 1, 1),
-                    MTLSizeMake(256, 1, 1), 8 * sizeof(float));
-    auto gemm = [&](PreTable table, const LinearPlan& plan) {
-      encode_dispatch(exact ? PGemmF32 : PGemmH2, pre_tables[base + table],
-                      MTLSizeMake(plan.rows / 128, plan.ksplit, 1), MTLSizeMake(32, 1, 1));
-    };
-    auto reduce = [&](PreTable table, const LinearPlan& plan) {
-      encode_threads(PReduce, pre_tables[base + table], size_t(plan.rows) * kCols, 256);
-    };
-    gemm(PGemQ, layer.lin[kQ]);
-    reduce(PRedQ, layer.lin[kQ]);
-    gemm(PGemK, layer.lin[kK]);
-    reduce(PRedK, layer.lin[kK]);
-    gemm(PGemV, layer.lin[kV]);
-    reduce(PRedV, layer.lin[kV]);
-    encode_dispatch(PRope, pre_tables[base + PRope2], MTLSizeMake(6, cols, 1),
-                    MTLSizeMake(128, 1, 1));
-    encode_dispatch(PAttn, pre_tables[base + PAttn2], MTLSizeMake(16, cols, 1),
-                    MTLSizeMake(32, 1, 1));
-    gemm(PGemO, layer.lin[kO]);
-    reduce(PRedO, layer.lin[kO]);
-    encode_dispatch(PNorm, pre_tables[base + PNorm2], MTLSizeMake(cols, 1, 1),
-                    MTLSizeMake(256, 1, 1), 8 * sizeof(float));
-    gemm(PGemGate, layer.lin[kGate]);
-    reduce(PRedGate, layer.lin[kGate]);
-    gemm(PGemUp, layer.lin[kUp]);
-    reduce(PRedUp, layer.lin[kUp]);
-    encode_threads(PSilu, pre_tables[base + PSilu2], size_t(6144) * kCols, 256);
-    gemm(PGemDown, layer.lin[kDown]);
-    reduce(PRedDown, layer.lin[kDown]);
+  timings.decode_ms = decode_ms;
+  timings.decode_steps = decode_steps;
+  std::vector<int32_t> out = std::move(out_tokens_cache);
+  out_tokens_cache.clear();
+  if (stop_on_end) {
+    std::vector<int32_t> trimmed;
+    for (int32_t t : out) {
+      if (t == kSpeechEnd || t == kStop) break;
+      trimmed.push_back(t);
+    }
+    return trimmed;
   }
-}
-
-void TernaryLM::Impl::prefill_chunks(const std::vector<int32_t>& tokens, int base_pos,
-                                     bool speaker_first, bool need_logits) {
-  if (tokens.empty()) return;
-  uint32_t* pre = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>([stepbuf contents]) +
-                                             pre_step_region);
-  uint32_t* tok = static_cast<uint32_t*>([tokbuf contents]);
-  pre[kStepIndex] = 0;
-  size_t off = 0;
-  uint32_t chunk = 0;
-  while (off < tokens.size()) {
-    if (chunk >= tokbuf_capacity) throw std::runtime_error("prefill chunk capacity exceeded");
-    int n = int(std::min<size_t>(kCols, tokens.size() - off));
-    int cols = (n + 3) & ~3;
-    pre[kStepPos + chunk] = uint32_t(base_pos + int(off));
-    pre[kStepCols + chunk] = uint32_t(cols);
-    pre[kStepCount + chunk] = uint32_t(n);
-    pre[kStepSpeaker + chunk] = (speaker_first && off == 0) ? 1u : 0u;
-    for (int i = 0; i < n; ++i) tok[chunk * kCols + i] = uint32_t(tokens[off + i]);
-    ++chunk;
-    off += size_t(n);
-  }
-
-  id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
-  [cb beginCommandBufferWithAllocator:alloc];
-  enc = [cb computeCommandEncoder];
-  off = 0;
-  uint32_t c = 0;
-  int last_cols = 0;
-  while (off < tokens.size()) {
-    int n = int(std::min<size_t>(kCols, tokens.size() - off));
-    int cols = (n + 3) & ~3;
-    encode_threads(PEmbed, pre_embed, size_t(kHidden) * kCols, 256);
-    encode_layers_prefill(cols);
-    encode_threads(PStepNext, pre_step, 1, 1);
-    last_cols = cols;
-    off += size_t(n);
-    ++c;
-  }
-  if (need_logits) {
-    encode_dispatch(PNorm, pre_final, MTLSizeMake(last_cols, 1, 1), MTLSizeMake(256, 1, 1),
-                    8 * sizeof(float));
-    UniformExtract ex = uniform<UniformExtract>(slot_extract);
-    ex.col = uint32_t(last_cols - 4);
-    // the real last token column inside the final chunk
-    size_t remaining = tokens.size();
-    int last_n = int(remaining % kCols);
-    if (last_n == 0) last_n = kCols;
-    ex.col = uint32_t(last_n - 1);
-    encode_threads(PExtract, pre_extract, size_t(kHidden), 256);
-    encode_dispatch(PLmHead, pre_lm, MTLSizeMake((kSliceRows + 31) / 32, 1, 1),
-                    MTLSizeMake(256, 1, 1), 256 * sizeof(float));
-  }
-  [enc endEncoding];
-  [cb endCommandBuffer];
-  id<MTL4CommandBuffer> list[1] = {cb};
-  [queue commit:list count:1];
-  sync();
-  [alloc reset];
+  return out;
 }
 
 // ---------------------------------------------------------------------------
-// public API
-
-TernaryLM::TernaryLM() : impl_(new Impl()) {}
-TernaryLM::~TernaryLM() = default;
-
-void TernaryLM::load(const std::string& checkpoint_path) {
-  Options defaults;
-  load(checkpoint_path, defaults);
-}
-
-void TernaryLM::load(const std::string& checkpoint_path, const Options& options) {
-  impl_->options = options;
-  const double t0 = now_ms();
-  impl_->create_device();
-
-  // ---- map the checkpoint and read its header
-  MappedFile file;
-  {
-    int fd = ::open(checkpoint_path.c_str(), O_RDONLY);
-    if (fd < 0) throw std::runtime_error("cannot open checkpoint: " + checkpoint_path);
-    struct stat st {};
-    if (::fstat(fd, &st) != 0) throw std::runtime_error("cannot stat checkpoint");
-    void* p = ::mmap(nullptr, size_t(st.st_size), PROT_READ, MAP_SHARED, fd, 0);
-    ::close(fd);
-    if (p == MAP_FAILED) throw std::runtime_error("cannot map checkpoint");
-    file.data = static_cast<const uint8_t*>(p);
-    file.size = size_t(st.st_size);
-  }
-  if (file.size < 9) throw std::runtime_error("checkpoint is too small");
-  uint64_t header_len = 0;
-  std::memcpy(&header_len, file.data, 8);
-  if (header_len > 64u * 1024u * 1024u || 8 + header_len > file.size) {
-    throw std::runtime_error("checkpoint header is implausible");
-  }
-  std::string header(reinterpret_cast<const char*>(file.data + 8), size_t(header_len));
-  std::string err;
-  auto header_json = vt::Json::parse(header, err);
-  if (!header_json) throw std::runtime_error("safetensors header: " + err);
-  const vt::Json& meta = (*header_json)["__metadata__"];
-  if (meta["format"].str != "kittenml-ternary-1.58") {
-    throw std::runtime_error("checkpoint is not the packed ternary format: " +
-                             meta["format"].str);
-  }
-  if (meta["group_size"].str != "128") {
-    throw std::runtime_error("unsupported ternary group size: " + meta["group_size"].str);
-  }
-  auto tensors = impl_->parse_header(header);
-  const uint8_t* data = file.data + 8 + header_len;
-  const bool trace = options.verbose;
-  auto mark = [&](const char* what, double t) {
-    if (trace) std::fprintf(stderr, "[load] %-16s %7.1f ms\n", what, t);
-  };
-  double tp = now_ms();
-
-  // ---- plans and buffers
-  impl_->build_plans(tensors);
-  impl_->layout_activations();
-  mark("plans", now_ms() - tp);
-
-  auto make_buffer = [&](size_t bytes, const char* label) {
-    id<MTLBuffer> buf = [impl_->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-    if (!buf) throw std::runtime_error(std::string("failed to allocate ") + label);
-    buf.label = [NSString stringWithUTF8String:label];
-    return buf;
-  };
-  impl_->kvbuf = make_buffer(size_t(kLayers) * 16 * options.kv_capacity * kHeadDim * 4, "kv");
-  impl_->wbuf = make_buffer(size_t(impl_->total_words) * 4, "weights");
-  impl_->sbuf = make_buffer(size_t(impl_->total_scales) * 4, "scales");
-  impl_->embbuf = make_buffer(size_t(kVocab) * kHidden * 2, "embed");
-  impl_->lmbuf = make_buffer(size_t(kSliceRows) * kHidden * 2, "lm_head_slice");
-  impl_->actbuf = make_buffer(impl_->act_bytes, "activations");
-  impl_->normbuf = make_buffer(size_t(impl_->norm_elems) * 4, "norms");
-  impl_->stepbuf = make_buffer(2 * size_t(Impl::kStepRegionBytes), "steps");
-  impl_->tokbuf = make_buffer(size_t(impl_->tokbuf_capacity) * kCols * 4, "tokens_in");
-  impl_->statebuf = make_buffer(2048, "sampling_state");
-  impl_->ubuf = make_buffer(1024 * 1024, "uniforms");
-  mark("buffers", now_ms() - tp); tp = now_ms();
-
-  if (!getenv("KITTEN_SKIP_UNPACK")) impl_->unpack_all(tensors, data);
-  mark("unpack", now_ms() - tp); tp = now_ms();
-  if (!getenv("KITTEN_SKIP_DENSE")) impl_->load_dense(tensors, data);
-  mark("dense", now_ms() - tp); tp = now_ms();
-
-  impl_->create_pipelines();
-  mark("pipelines", now_ms() - tp); tp = now_ms();
-  impl_->write_static_uniforms();
-  mark("uniforms", now_ms() - tp); tp = now_ms();
-  impl_->create_tables();
-  mark("tables", now_ms() - tp);
-
-  impl_->loaded = true;
-  impl_->timings.load_ms = now_ms() - t0;
-  file.release();
-  if (options.verbose) {
-    std::fprintf(stderr,
-                 "[kitten-lm] %.0f MB ternary (%.1f MB packed + %.1f MB scales), %.1f MB "
-                 "lm_head slice, load %.0f ms\n",
-                 double(impl_->total_words) * 4.0 / 1e6,
-                 double(impl_->total_words) * 4.0 / 1e6,
-                 double(impl_->total_scales) * 4.0 / 1e6,
-                 double(kSliceRows) * kHidden * 2 / 1e6, impl_->timings.load_ms);
-  }
-}
+// voices and prompt assembly
 
 void TernaryLM::load_tokenizer(const std::string& tokenizer_json) {
   impl_->tokenizer.load(tokenizer_json);
@@ -1569,11 +1615,12 @@ void TernaryLM::set_voice(const Voice& voice) {
   impl_->voice_prefix.push_back(kRefTextStart);
   if (impl_->have_tokenizer) {
     std::string transcript = voice.transcript;
-    while (!transcript.empty() && (transcript.back() == '\n' || transcript.back() == ' ')) {
-      transcript.pop_back();
-    }
     size_t start = transcript.find_first_not_of(" \t\r\n");
     if (start != std::string::npos) transcript = transcript.substr(start);
+    while (!transcript.empty() &&
+           (transcript.back() == '\n' || transcript.back() == '\r' || transcript.back() == ' ')) {
+      transcript.pop_back();
+    }
     auto ids = impl_->tokenizer.encode(transcript);
     impl_->voice_prefix.insert(impl_->voice_prefix.end(), ids.begin(), ids.end());
   }
@@ -1634,19 +1681,17 @@ void TernaryLM::prefill_ids(const std::vector<int32_t>& segment) {
 void TernaryLM::reset_decode() {
   uint32_t* st = static_cast<uint32_t*>([impl_->statebuf contents]);
   std::memset(st, 0, 80 * sizeof(uint32_t));
-  int32_t last = impl_->segment.empty() ? int32_t(kSpeechStart) : impl_->segment.back();
+  const int32_t last = impl_->segment.empty() ? int32_t(kSpeechStart) : impl_->segment.back();
   uint32_t run = 0;
   for (size_t i = impl_->segment.size(); i-- > 0;) {
     if (impl_->segment[i] != last) break;
     ++run;
   }
-  st[0] = uint32_t(last);
-  st[1] = run;
-  st[2] = 0;
-  st[3] = 0;
-  st[4] = 63;  // ring position, so the first append lands at slot 0
-  st[5] = impl_->settings.seed_hi;
-  st[6] = impl_->settings.seed_lo;
+  st[kStateLast] = uint32_t(last);
+  st[kStateRun] = run;
+  st[kStateRingPos] = 63;  // next append lands in slot 0
+  st[kStateRng] = impl_->settings.seed_hi;
+  st[kStateRng + 1] = impl_->settings.seed_lo;
   uint32_t* tokens = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>([impl_->actbuf contents]) +
                                                   impl_->act.tokens);
   tokens[0] = uint32_t(last);
@@ -1655,6 +1700,18 @@ void TernaryLM::reset_decode() {
 
 std::vector<int32_t> TernaryLM::generate(int max_new_tokens) {
   return impl_->generate_impl(max_new_tokens, true);
+}
+
+void TernaryLM::debug_set_decode_token(int32_t token) {
+  uint32_t* tokens = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>([impl_->actbuf contents]) +
+                                                  impl_->act.tokens);
+  tokens[0] = uint32_t(token);
+  uint32_t* pre = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>([impl_->stepbuf contents]) +
+                                              impl_->dec_step_region);
+  pre[kStepIndex] = 0;
+  pre[kStepCols] = 1;
+  pre[kStepCount] = 1;
+  pre[kStepSpeaker] = 0;
 }
 
 void TernaryLM::force_step(int32_t token) {
@@ -1668,93 +1725,11 @@ void TernaryLM::force_step(int32_t token) {
   pre[kStepCols] = 1;
   pre[kStepCount] = 1;
   pre[kStepSpeaker] = 0;
-
-  id<MTL4CommandBuffer> cb = [impl_->dev newCommandBuffer];
-  [cb beginCommandBufferWithAllocator:impl_->alloc];
-  impl_->enc = [cb computeCommandEncoder];
+  impl_->begin_commands();
   impl_->encode_forward_decode();
-  [impl_->enc setComputePipelineState:impl_->pipes[Impl::PStepNext]];
-  [impl_->enc setArgumentTable:impl_->dec_step_table];
-  [impl_->enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-  [impl_->enc endEncoding];
-  [cb endCommandBuffer];
-  id<MTL4CommandBuffer> list[1] = {cb};
-  [impl_->queue commit:list count:1];
+  impl_->encode_spec(impl_->dec_step_spec);
   impl_->sync();
-  [impl_->alloc reset];
   ++impl_->position;
-}
-
-std::vector<int32_t> TernaryLM::Impl::generate_impl(int max_new_tokens, bool stop_on_end) {
-  std::vector<int32_t> out;
-  if (!prefilled) throw std::runtime_error("prefill a segment before decoding");
-  prepare_sampling_uniforms();
-  const int batch_max = 256;
-  int produced = 0;
-  double decode_ms = 0.0;
-  int decode_steps = 0;
-  uint32_t* tokens =
-      reinterpret_cast<uint32_t*>(static_cast<uint8_t*>([actbuf contents]) + act.tokens);
-  uint32_t* st = static_cast<uint32_t*>([statebuf contents]);
-
-  while (produced < max_new_tokens) {
-    int n = std::min(batch_max, max_new_tokens - produced);
-    if (n <= 0) break;
-    uint32_t* pre = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>([stepbuf contents]) +
-                                               dec_step_region);
-    pre[kStepIndex] = 0;
-    for (int s = 0; s < n; ++s) {
-      pre[kStepPos + s] = uint32_t(position + s);
-      pre[kStepCols + s] = 1;
-      pre[kStepCount + s] = 1;
-      pre[kStepSpeaker + s] = 0;
-    }
-    const double t0 = now_ms();
-    id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
-    [cb beginCommandBufferWithAllocator:alloc];
-    enc = [cb computeCommandEncoder];
-    for (int s = 0; s < n; ++s) {
-      const bool last = (s == n - 1) && (produced + n >= max_new_tokens);
-      encode_dispatch(PPrep, dec_prep, MTLSizeMake(1, 1, 1), MTLSizeMake(512, 1, 1),
-                      32 * sizeof(uint32_t));
-      encode_dispatch(PDraw, dec_draw, MTLSizeMake(1, 1, 1), MTLSizeMake(128, 1, 1),
-                      128 * sizeof(float), 128 * sizeof(uint32_t));
-      encode_forward_decode();
-      (void)last;
-      [enc setComputePipelineState:pipes[PStepNext]];
-      [enc setArgumentTable:dec_step_table];
-      [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-    }
-    [enc endEncoding];
-    [cb endCommandBuffer];
-    id<MTL4CommandBuffer> list[1] = {cb};
-    [queue commit:list count:1];
-    sync();
-    [alloc reset];
-    const double elapsed = now_ms() - t0;
-    decode_ms += elapsed;
-    decode_steps += n;
-    position += n;
-    produced += n;
-
-    // harvest the tokens this batch produced
-    for (int s = 0; s < n; ++s) {
-      int index = decode_steps - n + s;
-      out.push_back(int32_t(tokens[1 + index]));
-    }
-    if (stop_on_end && st[kStateStop]) break;
-  }
-  timings.decode_ms = decode_ms;
-  timings.decode_steps = decode_steps;
-  if (stop_on_end) {
-    std::vector<int32_t> trimmed;
-    for (int32_t t : out) {
-      if (t == kSpeechEnd || t == kStop) break;
-      trimmed.push_back(t);
-    }
-    return trimmed;
-  }
-  return out;
 }
 
 void TernaryLM::set_settings(const DecodeSettings& settings) {
@@ -1763,8 +1738,10 @@ void TernaryLM::set_settings(const DecodeSettings& settings) {
 }
 const DecodeSettings& TernaryLM::settings() const { return impl_->settings; }
 
+// ---------------------------------------------------------------------------
+// readback
+
 std::vector<float> TernaryLM::read_logits() {
-  impl_->sync();
   const float* p = reinterpret_cast<const float*>(static_cast<uint8_t*>([impl_->actbuf contents]) +
                                                   impl_->act.logits);
   return std::vector<float>(p, p + kSliceRows);
@@ -1772,8 +1749,14 @@ std::vector<float> TernaryLM::read_logits() {
 
 std::vector<float> TernaryLM::read_filtered_scores() { return read_logits(); }
 
+std::vector<float> TernaryLM::read_candidate_scores() {
+  const float* p = reinterpret_cast<const float*>(
+      static_cast<uint8_t*>([impl_->actbuf contents]) + impl_->act.cand_val);
+  int count = std::min(impl_->settings.top_k, kSliceRows);
+  return std::vector<float>(p, p + count);
+}
+
 std::vector<int32_t> TernaryLM::read_candidates() {
-  impl_->sync();
   const uint32_t* p = reinterpret_cast<const uint32_t*>(
       static_cast<uint8_t*>([impl_->actbuf contents]) + impl_->act.cand_idx);
   int count = std::min(impl_->settings.top_k, kSliceRows);
@@ -1783,32 +1766,473 @@ std::vector<int32_t> TernaryLM::read_candidates() {
 }
 
 int32_t TernaryLM::last_token() {
-  impl_->sync();
   const uint32_t* tokens = reinterpret_cast<const uint32_t*>(
       static_cast<uint8_t*>([impl_->actbuf contents]) + impl_->act.tokens);
   return int32_t(tokens[0]);
 }
 
 std::vector<float> TernaryLM::read_hidden() {
-  impl_->sync();
   const float* p = reinterpret_cast<const float*>(static_cast<uint8_t*>([impl_->actbuf contents]) +
                                                   impl_->act.xnc);
   return std::vector<float>(p, p + kHidden);
 }
 
 std::vector<float> TernaryLM::read_activation(int which) {
+  switch (which) {
+    case 0: case 1: case 2: {
+      const uint32_t off = which == 0 ? impl_->act.gate : which == 1 ? impl_->act.up : impl_->act.act;
+      const float* p = reinterpret_cast<const float*>(
+          static_cast<uint8_t*>([impl_->actbuf contents]) + off);
+      return std::vector<float>(p, p + size_t(6144) * kCols);
+    }
+    case 3: case 6: case 4: case 5: {
+      const uint32_t off = which == 3 ? impl_->act.attn : which == 6 ? impl_->act.q
+                           : which == 4 ? impl_->act.x : impl_->act.xn;
+      const float* p = reinterpret_cast<const float*>(
+          static_cast<uint8_t*>([impl_->actbuf contents]) + off);
+      return std::vector<float>(p, p + size_t(kHidden) * kCols);
+    }
+    case 7: case 8: {
+      const uint32_t off = which == 7 ? impl_->act.k : impl_->act.v;
+      const float* p = reinterpret_cast<const float*>(
+          static_cast<uint8_t*>([impl_->actbuf contents]) + off);
+      return std::vector<float>(p, p + size_t(kKvHeads) * kHeadDim * kCols);
+    }
+    case 10: {
+      const float* p = reinterpret_cast<const float*>(
+          static_cast<uint8_t*>([impl_->actbuf contents]) + impl_->act.xlast);
+      return std::vector<float>(p, p + kHidden);
+    }
+    case 9: {
+      const float* p = reinterpret_cast<const float*>(
+          static_cast<uint8_t*>([impl_->actbuf contents]) + impl_->act.attnc);
+      return std::vector<float>(p, p + kHidden);
+    }
+    default: return read_hidden();
+  }
+}
+
+void TernaryLM::debug_prefill(const std::vector<int32_t>& ids, bool speaker_first) {
+  impl_->prefill_chunks(ids, 0, speaker_first, false);
+  impl_->position = int(ids.size());
+  impl_->segment.clear();
+  impl_->prefilled = false;
+  reset_decode();
+}
+
+std::vector<float> TernaryLM::debug_read_norm(int which, int layer) {
+  const float* norms = static_cast<const float*>([impl_->normbuf contents]);
+  const LayerPlan& plan = impl_->layers[size_t(layer)];
+  uint32_t off = which == 0 ? plan.norm_in : which == 1 ? plan.norm_post
+                 : which == 2 ? plan.qnorm : which == 3 ? plan.knorm : impl_->norm_final;
+  const int n = (which == 2 || which == 3) ? kHeadDim : kHidden;
+  return std::vector<float>(norms + off, norms + off + n);
+}
+
+double TernaryLM::debug_bench_spec(int spec_index, int repetitions) {
+  if (spec_index >= int(impl_->dec_forward_specs.size())) return 0.0;
+  const double t0 = now_ms();
+  impl_->begin_commands();
+  for (int i = 0; i < repetitions; ++i) {
+    impl_->encode_spec(impl_->dec_forward_specs[size_t(spec_index)]);
+  }
   impl_->sync();
-  uint32_t off = which == 0 ? impl_->act.gate : which == 1 ? impl_->act.up
-                 : which == 2 ? impl_->act.act : impl_->act.attn;
-  const float* p = reinterpret_cast<const float*>(static_cast<uint8_t*>([impl_->actbuf contents]) +
-                                                  off);
-  int rows = which == 3 ? kHidden : 6144;
-  return std::vector<float>(p, p + rows);
+  return now_ms() - t0;
+}
+
+double TernaryLM::debug_bench_dispatch(int which, int repetitions) {
+  const double t0 = now_ms();
+  impl_->begin_commands();
+  for (int i = 0; i < repetitions; ++i) {
+    if (which == 0) {
+      impl_->encode_spec(impl_->dec_step_spec);
+    } else if (which == 1) {
+      impl_->encode_spec(impl_->dec_prep_spec);
+    } else if (which == 2) {
+      impl_->encode_spec(impl_->dec_draw_spec);
+    } else {
+      for (const auto& spec : impl_->dec_forward_specs) impl_->encode_spec(spec);
+    }
+  }
+  impl_->sync();
+  return now_ms() - t0;
+}
+
+double TernaryLM::debug_bench_pre_spec(int spec_index, int count, int repetitions) {
+  uint32_t* pre = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>([impl_->stepbuf contents]) +
+                                             impl_->pre_step_region);
+  uint32_t* tok = static_cast<uint32_t*>([impl_->tokbuf contents]);
+  const int n = count;
+  const int cols = (n + 3) & ~3;
+  pre[kStepIndex] = 0;
+  pre[kStepPos] = 0;
+  pre[kStepCols] = uint32_t(cols);
+  pre[kStepCount] = uint32_t(n);
+  pre[kStepSpeaker] = 1;
+  for (int i = 0; i < n; ++i) tok[i] = 4498u;
+  const double t0 = now_ms();
+  impl_->begin_commands();
+  for (int r = 0; r < repetitions; ++r) {
+    impl_->encode_spec(impl_->pre_chunk_specs[size_t(spec_index)], cols);
+  }
+  impl_->sync();
+  return now_ms() - t0;
+}
+
+void TernaryLM::debug_dump_specs() {
+  static const char* names[] = {"embed", "norm", "gemv", "gemm_f32", "gemm_h2", "extract",
+                                "lmhead", "silu", "silu_dec", "rope", "attn", "prep", "draw",
+                                "step_next", "fill"};
+  for (size_t i = 0; i < impl_->dec_forward_specs.size(); ++i) {
+    const auto& sp = impl_->dec_forward_specs[i];
+    std::printf("spec %2zu %-10s grid %llu x %llu x %llu tg %llu cols_dim %d binds %zu\n", i,
+                names[sp.pipe], (unsigned long long)sp.grid.width, (unsigned long long)sp.grid.height,
+                (unsigned long long)sp.grid.depth, (unsigned long long)sp.tg.width, sp.cols_dim,
+                sp.binds.size());
+  }
+}
+
+void TernaryLM::debug_zero_kv() {
+  std::memset([impl_->kvbuf contents], 0, size_t([impl_->kvbuf length]));
+}
+
+void TernaryLM::debug_zero_activations() {
+  uint8_t* base = static_cast<uint8_t*>([impl_->actbuf contents]);
+  for (uint32_t off : {impl_->act.x, impl_->act.xn, impl_->act.xnh, impl_->act.xnc, impl_->act.q,
+                       impl_->act.k, impl_->act.v, impl_->act.attn, impl_->act.attnc,
+                       impl_->act.gate, impl_->act.up, impl_->act.act, impl_->act.acth,
+                       impl_->act.actc}) {
+    std::memset(base + off, 0, 256);
+  }
+  std::memset(base + impl_->act.x, 0, size_t(kHidden) * kCols * 4);
+  std::memset(base + impl_->act.xn, 0, size_t(kHidden) * kCols * 4);
+  std::memset(base + impl_->act.xnh, 0, size_t(kHidden) * kCols * 2);
+  std::memset(base + impl_->act.q, 0, size_t(kHidden) * kCols * 4);
+  std::memset(base + impl_->act.k, 0, size_t(kKvHeads) * kHeadDim * kCols * 4);
+  std::memset(base + impl_->act.v, 0, size_t(kKvHeads) * kHeadDim * kCols * 4);
+  std::memset(base + impl_->act.attn, 0, size_t(kHidden) * kCols * 4);
+  std::memset(base + impl_->act.gate, 0, size_t(6144) * kCols * 4);
+  std::memset(base + impl_->act.up, 0, size_t(6144) * kCols * 4);
+  std::memset(base + impl_->act.act, 0, size_t(6144) * kCols * 4);
+  std::memset(base + impl_->act.acth, 0, size_t(6144) * kCols * 2);
+  std::memset(base + impl_->act.actc, 0, size_t(6144) * 4);
+  std::memset(base + impl_->act.xnc, 0, size_t(kHidden) * 4);
+}
+
+void TernaryLM::debug_prefill_layers(const std::vector<int32_t>& ids, int spec_count) {
+  uint32_t* pre = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>([impl_->stepbuf contents]) +
+                                             impl_->pre_step_region);
+  uint32_t* tok = static_cast<uint32_t*>([impl_->tokbuf contents]);
+  const int n = int(ids.size());
+  const int cols = (n + 3) & ~3;
+  pre[kStepIndex] = 0;
+  pre[kStepPos] = 0;
+  pre[kStepCols] = uint32_t(cols);
+  pre[kStepCount] = uint32_t(n);
+  pre[kStepSpeaker] = 0;
+  for (int i = 0; i < n; ++i) tok[i] = uint32_t(ids[size_t(i)]);
+  impl_->begin_commands();
+  for (int i = 0; i < spec_count && i < int(impl_->pre_chunk_specs.size()); ++i) {
+    impl_->encode_spec(impl_->pre_chunk_specs[size_t(i)], cols);
+  }
+  impl_->sync();
+}
+
+void TernaryLM::debug_kv_scan(long* first_bad, double* max_abs) {
+  const float* kv = static_cast<const float*>([impl_->kvbuf contents]);
+  const size_t n = size_t(kLayers) * 16 * impl_->options.kv_capacity * kHeadDim;
+  long bad = -1;
+  double mx = 0.0;
+  for (size_t i = 0; i < n; ++i) {
+    uint32_t bits;
+    std::memcpy(&bits, kv + i, 4);
+    const uint32_t exp = (bits >> 23) & 0xFFu;
+    if (exp == 0xFFu) {
+      if (bad < 0) bad = long(i);
+      continue;
+    }
+    mx = std::max(mx, double(std::fabs(kv[i])));
+  }
+  if (first_bad) *first_bad = bad;
+  if (max_abs) *max_abs = mx;
+}
+
+std::vector<float> TernaryLM::debug_read_kv(int layer, int head, int pos0, int count) {
+  const float* kv = static_cast<const float*>([impl_->kvbuf contents]);
+  const int cap = impl_->options.kv_capacity;
+  std::vector<float> out(size_t(count) * kHeadDim * 2);
+  for (int side = 0; side < 2; ++side) {
+    const float* base = kv + size_t((layer * 16 + side * 8 + head) * cap) * kHeadDim;
+    for (int t = 0; t < count; ++t) {
+      for (int d = 0; d < kHeadDim; ++d) {
+        out[size_t(side) * size_t(count) * kHeadDim + size_t(t) * kHeadDim + d] =
+            base[size_t(pos0 + t) * kHeadDim + d];
+      }
+    }
+  }
+  return out;
+}
+
+void TernaryLM::debug_run_decode_prefix(int count, int position) {
+  uint32_t* pre = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>([impl_->stepbuf contents]) +
+                                              impl_->dec_step_region);
+  pre[kStepIndex] = 0;
+  pre[kStepPos] = uint32_t(position);
+  pre[kStepCols] = 1;
+  pre[kStepCount] = 1;
+  pre[kStepSpeaker] = 0;
+  impl_->begin_commands();
+  for (int i = 0; i < count && i < int(impl_->dec_forward_specs.size()); ++i) {
+    impl_->encode_spec(impl_->dec_forward_specs[size_t(i)]);
+  }
+  impl_->sync();
 }
 
 TernaryLM::Timings TernaryLM::timings() const { return impl_->timings; }
 size_t TernaryLM::packed_weight_bytes() const { return size_t(impl_->total_words) * 4; }
-size_t TernaryLM::scale_bytes() const { return size_t(impl_->total_scales) * 4; }
+size_t TernaryLM::scale_bytes() const { return size_t(impl_->total_scales) * 2; }
+
+// ---------------------------------------------------------------------------
+// CPU cross-check of every kernel stage that has a cheap reference
+
+TernaryLM::SelfCheck TernaryLM::self_check(int32_t token) {
+  SelfCheck out;
+  std::ostringstream rep;
+  auto* im = impl_.get();
+  const float* norms = static_cast<const float*>([im->normbuf contents]);
+  const uint32_t* words = static_cast<const uint32_t*>([im->wbuf contents]);
+  const uint16_t* scales = static_cast<const uint16_t*>([im->sbuf contents]);
+  const uint16_t* embed = static_cast<const uint16_t*>([im->embbuf contents]);
+  const float* xcol = reinterpret_cast<const float*>(static_cast<uint8_t*>([im->actbuf contents]) +
+                                                     im->act.x);
+  const float* xn = reinterpret_cast<const float*>(static_cast<uint8_t*>([im->actbuf contents]) +
+                                                   im->act.xn);
+  // decode publishes only the compact column-0 vectors
+  const float* xnc = reinterpret_cast<const float*>(static_cast<uint8_t*>([im->actbuf contents]) +
+                                                    im->act.xnc);
+  uint32_t* tokens = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>([im->actbuf contents]) +
+                                                  im->act.tokens);
+  uint32_t* pre = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>([im->stepbuf contents]) +
+                                              im->dec_step_region);
+  pre[kStepIndex] = 0;
+  pre[kStepPos] = 0;
+  pre[kStepCols] = 1;
+  pre[kStepCount] = 1;
+  pre[kStepSpeaker] = 0;
+  tokens[0] = uint32_t(token);
+
+  // 1. embedding gather
+  {
+    im->begin_commands();
+    im->encode_spec(im->dec_forward_specs[0]);
+    im->sync();
+    double worst = 0.0;
+    for (int r = 0; r < kHidden; ++r) {
+      float expect = bf16_to_float(embed[size_t(token) * kHidden + r]);
+      worst = std::max(worst, double(std::fabs(xcol[r * kCols] - expect)));
+    }
+    out.embed_max_diff = worst;
+    rep << "embed          max|d| " << worst << "\n";
+  }
+
+  // 2. RMSNorm against a CPU reference
+  std::vector<float> vec(static_cast<size_t>(kHidden));
+  for (int r = 0; r < kHidden; ++r) vec[size_t(r)] = xcol[r * kCols];
+  {
+    double sum = 0.0;
+    for (float v : vec) sum += double(v) * v;
+    const float rms = float(1.0 / std::sqrt(sum / kHidden + double(kRmsEps)));
+    im->begin_commands();
+    im->encode_spec(im->dec_forward_specs[1]);
+    im->sync();
+    double worst = 0.0;
+    for (int r = 0; r < kHidden; ++r) {
+      float expect = vec[size_t(r)] * rms * norms[im->layers[0].norm_in + r];
+      worst = std::max(worst, double(std::fabs(xnc[r] - expect)));
+    }
+    out.rmsnorm_max_diff = worst;
+    rep << "rmsnorm        max|d| " << worst << "\n";
+  }
+
+  // 3. q_proj GEMV against a CPU dot product over the same packed tile
+  {
+    auto row_macs = [&](const LinearPlan& plan, uint32_t r, const float* vector) {
+      double acc = 0.0;
+      const uint32_t kblocks = plan.k / 64u;
+      for (uint32_t kb = 0; kb < kblocks; ++kb) {
+        const uint32_t* tile =
+            words + plan.woff + uint64_t((r / 128u) * kblocks + kb) * 512u + (r % 128u) * 4u;
+        const float sc = bf16_to_float(scales[plan.soff + (kb / 2) * plan.rows + r]);
+        double blk = 0.0;
+        for (int wi = 0; wi < 4; ++wi) {
+          uint32_t wd = tile[wi];
+          for (int j = 0; j < 16; ++j) {
+            const int code = int(wd & 3u);
+            wd >>= 2;
+            blk += double(vector[kb * 64u + uint32_t(wi * 16 + j)]) * double(code - 1);
+          }
+        }
+        acc += blk * double(sc);
+      }
+      return acc;
+    };
+    std::vector<float> vec2(static_cast<size_t>(kHidden));
+    for (int r = 0; r < kHidden; ++r) vec2[size_t(r)] = xnc[r];
+    im->begin_commands();
+    im->encode_spec(im->dec_forward_specs[2]);
+    im->sync();
+    const float* q = reinterpret_cast<const float*>(static_cast<uint8_t*>([im->actbuf contents]) +
+                                                   im->act.q);
+    double worst = 0.0, worst_rel = 0.0;
+    for (uint32_t r = 0; r < 32; ++r) {
+      const float expect = float(row_macs(im->layers[0].lin[kQ], r, vec2.data()));
+      const float got = q[r * kCols];
+      if (r < 3) rep << "  q[" << r << "] got " << got << " expect " << expect << "\n";
+      worst = std::max(worst, double(std::fabs(got - expect)));
+      worst_rel = std::max(worst_rel, double(std::fabs(got - expect)) /
+                                          std::max(1e-3, double(std::fabs(expect))));
+    }
+    out.gemv_max_diff = worst;
+    out.gemv_rel = worst_rel;
+    rep << "q_proj gemv    max|d| " << worst << "  max rel " << worst_rel << "\n";
+  }
+
+  // 3b. gate/up GEMV (two matrices in one dispatch) against the CPU
+  {
+    auto row_macs = [&](const LinearPlan& plan, uint32_t r, const float* vector) {
+      double acc = 0.0;
+      const uint32_t kblocks = plan.k / 64u;
+      for (uint32_t kb = 0; kb < kblocks; ++kb) {
+        const uint32_t* tile =
+            words + plan.woff + uint64_t((r / 128u) * kblocks + kb) * 512u + (r % 128u) * 4u;
+        const float sc = bf16_to_float(scales[plan.soff + (kb / 2) * plan.rows + r]);
+        double blk = 0.0;
+        for (int wi = 0; wi < 4; ++wi) {
+          uint32_t wd = tile[wi];
+          for (int j = 0; j < 16; ++j) {
+            const int code = int(wd & 3u);
+            wd >>= 2;
+            blk += double(vector[kb * 64u + uint32_t(wi * 16 + j)]) * double(code - 1);
+          }
+        }
+        acc += blk * double(sc);
+      }
+      return acc;
+    };
+    im->begin_commands();
+    for (int i = 0; i <= 7; ++i) im->encode_spec(im->dec_forward_specs[i]);
+    im->sync();
+    std::vector<float> vec2(static_cast<size_t>(kHidden));
+    for (int r = 0; r < kHidden; ++r) vec2[size_t(r)] = xnc[r];
+    const float* gate = reinterpret_cast<const float*>(static_cast<uint8_t*>([im->actbuf contents]) +
+                                                      im->act.gate);
+    const float* up = reinterpret_cast<const float*>(static_cast<uint8_t*>([im->actbuf contents]) +
+                                                    im->act.up);
+    double worst = 0.0;
+    const uint32_t rows_to_check[] = {0, 1, 2, 100, 383, 384, 1000, 3000, 6143, 6144, 7000};
+    for (uint32_t r : rows_to_check) {
+      const bool is_gate = r < 6144u;
+      const uint32_t rq = is_gate ? r : r - 6144u;
+      const LinearPlan& plan = is_gate ? im->layers[0].lin[kGate] : im->layers[0].lin[kUp];
+      const float expect = float(row_macs(plan, rq, vec2.data()));
+      const float got = is_gate ? gate[rq * kCols] : up[rq * kCols];
+      worst = std::max(worst, double(std::fabs(got - expect)));
+      rep << "  " << (is_gate ? "gate" : "up") << "[" << rq << "] got " << got << " expect "
+          << expect << "\n";
+    }
+    out.gemv_gu_max_diff = worst;
+    rep << "gate/up gemv   max|d| " << worst << "\n";
+  }
+
+  // 4. prefill: embed + norm + q GEMM + reduce over four columns, against the CPU
+  {
+    const int32_t ids[4] = {kTextStart, 4498, 279, 10867};
+    uint32_t* pre = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>([im->stepbuf contents]) +
+                                               im->pre_step_region);
+    pre[kStepIndex] = 0;
+    pre[kStepPos] = 0;
+    pre[kStepCols] = 4;
+    pre[kStepCount] = 4;
+    pre[kStepSpeaker] = 0;
+    uint32_t* tok = static_cast<uint32_t*>([im->tokbuf contents]);
+    for (int i = 0; i < 4; ++i) tok[i] = uint32_t(ids[i]);
+
+    im->begin_commands();
+    im->encode_spec(im->pre_chunk_specs[0], 4);
+    im->encode_spec(im->pre_chunk_specs[1], 4);
+    im->sync();
+    const float* xp = reinterpret_cast<const float*>(static_cast<uint8_t*>([im->actbuf contents]) +
+                                                     im->act.x);
+    double embed_diff = 0.0;
+    for (int col = 0; col < 4; ++col) {
+      for (int r = 0; r < kHidden; ++r) {
+        float expect = bf16_to_float(embed[size_t(ids[col]) * kHidden + r]);
+        embed_diff = std::max(embed_diff, double(std::fabs(xp[r * kCols + col] - expect)));
+      }
+    }
+    double norm_diff = 0.0;
+    for (int col = 0; col < 4; ++col) {
+      double sum = 0.0;
+      for (int r = 0; r < kHidden; ++r) sum += double(xp[r * kCols + col]) * xp[r * kCols + col];
+      const float rms = float(1.0 / std::sqrt(sum / kHidden + double(kRmsEps)));
+      for (int r = 0; r < kHidden; ++r) {
+        float expect = xp[r * kCols + col] * rms * norms[im->layers[0].norm_in + r];
+        norm_diff = std::max(norm_diff, double(std::fabs(xn[r * kCols + col] - expect)));
+      }
+    }
+    rep << "prefill embed  max|d| " << embed_diff << "  norm max|d| " << norm_diff << "\n";
+
+    im->begin_commands();
+    im->encode_spec(im->pre_chunk_specs[2], 4);
+    im->sync();
+    const float* qp = reinterpret_cast<const float*>(static_cast<uint8_t*>([im->actbuf contents]) +
+                                                     im->act.q);
+    const uint16_t* xnh = reinterpret_cast<const uint16_t*>(
+        static_cast<uint8_t*>([im->actbuf contents]) + im->act.xnh);
+    auto gemm_row = [&](const LinearPlan& plan, uint32_t r, int col) {
+      double acc = 0.0;
+      const uint32_t kblocks = plan.k / 64u;
+      for (uint32_t kb = 0; kb < kblocks; ++kb) {
+        const uint32_t* tile =
+            words + plan.woff + uint64_t((r / 128u) * kblocks + kb) * 512u + (r % 128u) * 4u;
+        const float sc = bf16_to_float(scales[plan.soff + (kb / 2) * plan.rows + r]);
+        double blk = 0.0;
+        for (int wi = 0; wi < 4; ++wi) {
+          uint32_t wd = tile[wi];
+          for (int j = 0; j < 16; ++j) {
+            const int code = int(wd & 3u);
+            wd >>= 2;
+            const uint32_t idx = (kb * 64u + uint32_t(wi * 16 + j)) * kCols + uint32_t(col);
+            // the fp16 activation copy is stored divided by kActScale
+            const float a = im->options.exact_prefill
+                                ? xn[idx]
+                                : half_to_float(xnh[idx]) * kActScale;
+            blk += double(a) * double(code - 1);
+          }
+        }
+        acc += blk * double(sc);
+      }
+      return acc;
+    };
+    double gemm_abs = 0.0;
+    for (uint32_t r = 0; r < 8; ++r) {
+      for (int col = 0; col < 4; ++col) {
+        const double expect = gemm_row(im->layers[0].lin[kQ], r, col);
+        const double got = qp[r * kCols + col];
+        gemm_abs = std::max(gemm_abs, std::fabs(got - expect));
+        if (r < 2 && col < 2) {
+          rep << "  q[" << r << "," << col << "] got " << got << " expect " << expect << "\n";
+        }
+      }
+    }
+    rep << "prefill q gemm max|d| " << gemm_abs << "\n";
+    out.gemm_max_diff = std::max(out.gemm_max_diff, gemm_abs);
+  }
+
+  out.ok = out.embed_max_diff == 0.0 && out.rmsnorm_max_diff < 1e-5 && out.gemv_rel < 1e-4;
+  out.report = rep.str();
+  return out;
+}
 
 Voice load_voice(const std::string& voices_json, const std::string& name) {
   VoiceScanner scanner(voices_json);

@@ -1,27 +1,35 @@
 // KittenTTS 2 ternary speech LM: Metal 4.1 compute kernels.
 //
 // Weights stay packed as 2-bit trits: every 128-wide group is 64 uint32 words
-// (code 0 -> -1, 1 -> 0, 2 -> +1) plus one fp32 scale. At load time the checkpoint's
+// (code 0 -> -1, 1 -> 0, 2 -> +1) plus one scale. At load time the checkpoint's
 // base-3 bytes are repacked into that form AND into a k-blocked tile layout,
 // [row_block=128][kblock=64][row_in_block][4 words], so a warp reading one k-block
 // across 32 consecutive rows touches 512 contiguous bytes instead of 32 strided
-// 4-byte words. Scales are stored transposed, [group][row], for the same reason.
+// 4-byte words. Scales are stored transposed, [group][row], in the bf16 the checkpoint
+// ships, for the same reason.
 //
 // Activations are fp32. That is not a luxury here: this checkpoint's residual stream
 // reaches ~6.6e5, outside fp16 range, which is why the published backend runs bf16.
-// All accumulation is fp32 in the decode path and in the reference prefill path
-// (k_gemm_f32); k_gemm_h2 is the latency path and accumulates fp16 pairs inside one
-// 64-weight block before flushing to fp32 (documented deviation, measured by test_lm).
+// Accumulation is fp32 in the decode path; the prefill latency path (k_gemm_h2)
+// accumulates fp16 pairs inside one 64-weight block before flushing to fp32
+// (documented deviation, measured by test_lm), and k_gemm_f32 is the exact variant.
 //
 // Decode (one token) reads the 352 MB of packed weights once: 8 warps per
 // threadgroup split K, one lane per output row, warp partials combined in threadgroup
-// memory. Prefill (<= 16 tokens) also reads them once: each lane owns 4 rows x ncols
-// columns, so one 2-bit code feeds 12 or 16 multiply-accumulates.
+// memory, and column-0 compact vectors are the only activations it publishes.
+// Prefill (<= 16 tokens) reads them once too: one dispatch per matrix, 8 warps
+// splitting K and meeting in threadgroup memory, each lane owning 2 rows x ncols
+// columns so one 2-bit code feeds up to 16 multiply-accumulates.
 
 #include <metal_stdlib>
 using namespace metal;
 
 constant uint kHidden = 2048;
+// Activations in this checkpoint reach ~1e6, far outside half's 65504, so the fp16
+// copies the fast prefill GEMM reads are stored divided by kActScale; the group
+// scale is multiplied back when the fp16 accumulator flushes to fp32.
+constant constexpr float kActScale = 1024.0f;
+
 constant uint kCols = 16;      // padded column count of every 2-D activation buffer
 constant uint kHeads = 16;
 constant uint kKvHeads = 8;
@@ -106,7 +114,8 @@ kernel void k_embed(device const EmbedU& u [[buffer(0)]],
 struct NormU {
   float eps;
   uint n;
-  uint pad[2];
+  uint dec;  // 1: decode, the column-0 compact vector is the only consumer
+  uint pad;
 };
 
 kernel void k_rmsnorm(device const NormU& u [[buffer(0)]],
@@ -120,7 +129,7 @@ kernel void k_rmsnorm(device const NormU& u [[buffer(0)]],
                       uint lane [[thread_index_in_simdgroup]],
                       uint sg [[simdgroup_index_in_threadgroup]],
                       threadgroup float* sh [[threadgroup(0)]]) {
-  if (col >= u.n) return;
+  // the column count comes from the dispatch grid; u.n is only informational
   const uint kThreads = 256;
   const uint per = kHidden / kThreads;  // 8 rows per thread
   float sum = 0.0f;
@@ -134,11 +143,20 @@ kernel void k_rmsnorm(device const NormU& u [[buffer(0)]],
   float total = 0.0f;
   for (uint i = 0; i < kThreads / 32; ++i) total += sh[i];
   float rms = rsqrt(total / float(kHidden) + u.eps);
+  if (u.dec) {
+    // decode reads column 0 only: the compact vector is the whole output, and the
+    // strided tile stores would touch one cache line per row for 8 KB of data
+    for (uint i = 0; i < per; ++i) {
+      uint r = tid * per + i;
+      yc[r] = x[r * kCols + col] * rms * w[r];
+    }
+    return;
+  }
   for (uint i = 0; i < per; ++i) {
     uint r = tid * per + i;
     float v = x[r * kCols + col] * rms * w[r];
     y[r * kCols + col] = v;
-    yh[r * kCols + col] = half(v);
+    yh[r * kCols + col] = half(v * (1.0f / kActScale));
     if (col == 0) yc[r] = v;
   }
 }
@@ -161,7 +179,7 @@ struct GemvU {
 
 kernel void k_gemv(device const GemvU& u [[buffer(0)]],
                    device const uint* W [[buffer(1)]],
-                   device const float* S [[buffer(2)]],
+                   device const ushort* S [[buffer(2)]],
                    device const float* x [[buffer(3)]],
                    device float* o0 [[buffer(4)]],
                    device float* o1 [[buffer(5)]],
@@ -188,7 +206,7 @@ kernel void k_gemv(device const GemvU& u [[buffer(0)]],
   const uint kblocks = K >> 6;
   const uint tile = u.woff[m] + (r >> 7) * kblocks * 512u + (r & 127u) * 4u;
   device const uint* wrow = W + tile;
-  device const float* srow = S + u.soff[m] + r;
+  device const ushort* srow = S + u.soff[m] + r;
 
   const uint per_warp = kblocks >> 3;
   uint kb = warp * per_warp;
@@ -196,29 +214,32 @@ kernel void k_gemv(device const GemvU& u [[buffer(0)]],
   float acc = 0.0f;
   for (; kb < kb_end; ++kb) {
     uint4 w = *(device const uint4*)(wrow + kb * 512u);
-    float sc = srow[(kb >> 1) * u.rows[m]];
+    float sc = bf16_to_float(srow[(kb >> 1) * u.rows[m]]);
     device const float* xb = x + (kb << 6);
-    float blk = 0.0f;
+    // Code 0/1/2 converts to 0.0/1.0/2.0 and the -1 is taken once per k-block out of the
+    // sum of x, which removes one float op per weight from the inner loop (measurably
+    // the fastest exact mapping; an int->float plus a subtract per weight costs a few
+    // percent of the whole decode step).
+    // Four independent accumulators: one chain of 64 dependent FMAs would stall on its
+    // own latency instead of the memory it is waiting for.
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
     uint words[4] = {w.x, w.y, w.z, w.w};
     for (uint wi = 0; wi < 4; ++wi) {
       uint wd = words[wi];
       device const float4* xf = (device const float4*)(xb + wi * 16u);
       for (uint j = 0; j < 4; ++j) {
         float4 a = xf[j];
-        float c0 = float(int(wd & 3u)) - 1.0f;
-        float c1 = float(int((wd >> 2) & 3u)) - 1.0f;
-        float c2 = float(int((wd >> 4) & 3u)) - 1.0f;
-        float c3 = float(int((wd >> 6) & 3u)) - 1.0f;
+        b0 = fma(a.x, float(int(wd & 3u)), b0);
+        b1 = fma(a.y, float(int((wd >> 2u) & 3u)), b1);
+        b2 = fma(a.z, float(int((wd >> 4u) & 3u)), b2);
+        b3 = fma(a.w, float(int((wd >> 6u) & 3u)), b3);
         wd >>= 8;
-        blk = fma(a.x, c0, blk);
-        blk = fma(a.y, c1, blk);
-        blk = fma(a.z, c2, blk);
-        blk = fma(a.w, c3, blk);
       }
     }
-    acc += blk * sc;
+    // sum of the 64 x values of this k-block, two per lane, reduced across the warp
+    float sx = simd_sum(xb[lane] + xb[32u + lane]);
+    acc = fma(b0 + b1 + b2 + b3, sc, fma(-sx, sc, acc));
   }
-  acc = simd_sum(acc);
   sh[warp * 32u + lane] = acc;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (warp == 0) {
@@ -262,7 +283,8 @@ kernel void k_norm_rope_kv(device const RopeU& u [[buffer(0)]],
                            device const uint* stepbuf [[buffer(8)]],
                            uint2 tg [[threadgroup_position_in_grid]],
                            uint sg [[simdgroup_index_in_threadgroup]],
-                           uint lane [[thread_index_in_simdgroup]]) {
+                           uint lane [[thread_index_in_simdgroup]],
+                           threadgroup float* sh [[threadgroup(0)]]) {
   uint unit = tg.x * 4u + sg;  // 0..23: 16 q heads then 8 kv heads
   uint j = tg.y;
   uint step = stepbuf[kStepIndex];
@@ -279,22 +301,35 @@ kernel void k_norm_rope_kv(device const RopeU& u [[buffer(0)]],
   float v3 = src[(row0 + 3) * kCols + j];
   float sum = simd_sum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
   float rms = rsqrt(sum / float(kHeadDim) + u.eps);
-  float n0 = v0 * rms * nw[row0 + 0];
-  float n1 = v1 * rms * nw[row0 + 1];
-  float n2 = v2 * rms * nw[row0 + 2];
-  float n3 = v3 * rms * nw[row0 + 3];
+  // normalized head published through threadgroup memory: RoPE pairs dim d with
+  // d + 64, which is lane ^ 16, and both halves must read pre-rotation values
+  threadgroup float* mine = sh + sg * kHeadDim;
+  // q_norm/k_norm are per-head weights of width kHeadDim, so they index by the
+  // dimension inside the head, never by the row of the stacked projection
+  uint nd = lane * 4u;
+  mine[nd + 0u] = v0 * rms * nw[nd + 0u];
+  mine[nd + 1u] = v1 * rms * nw[nd + 1u];
+  mine[nd + 2u] = v2 * rms * nw[nd + 2u];
+  mine[nd + 3u] = v3 * rms * nw[nd + 3u];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  float p0 = simd_shuffle_xor(n0, 16);
-  float p1 = simd_shuffle_xor(n1, 16);
-  float p2 = simd_shuffle_xor(n2, 16);
-  float p3 = simd_shuffle_xor(n3, 16);
+  float n0 = mine[lane * 4u + 0u];
+  float n1 = mine[lane * 4u + 1u];
+  float n2 = mine[lane * 4u + 2u];
+  float n3 = mine[lane * 4u + 3u];
+  uint partner = (lane ^ 16u) * 4u;
+  float p0 = mine[partner + 0u];
+  float p1 = mine[partner + 1u];
+  float p2 = mine[partner + 2u];
+  float p3 = mine[partner + 3u];
+
   uint fbase = (lane & 15u) * 4u;
   float pos = float(base_pos + j);
   bool lo = lane < 16u;
-  float a0 = pos * freqs[fbase + 0];
-  float a1 = pos * freqs[fbase + 1];
-  float a2 = pos * freqs[fbase + 2];
-  float a3 = pos * freqs[fbase + 3];
+  float a0 = pos * freqs[fbase + 0u];
+  float a1 = pos * freqs[fbase + 1u];
+  float a2 = pos * freqs[fbase + 2u];
+  float a3 = pos * freqs[fbase + 3u];
   float c0 = cos(a0), s0 = sin(a0);
   float c1 = cos(a1), s1 = sin(a1);
   float c2 = cos(a2), s2 = sin(a2);
@@ -314,14 +349,14 @@ kernel void k_norm_rope_kv(device const RopeU& u [[buffer(0)]],
   if (pos_idx >= u.cap) return;
   device float* kbase = kv + (uint(u.layer * 16u + head) * u.cap + pos_idx) * kHeadDim;
   device float* vbase = kv + (uint(u.layer * 16u + 8u + head) * u.cap + pos_idx) * kHeadDim;
-  kbase[lane * 4u + 0] = o0;
-  kbase[lane * 4u + 1] = o1;
-  kbase[lane * 4u + 2] = o2;
-  kbase[lane * 4u + 3] = o3;
-  vbase[lane * 4u + 0] = v[(row0 + 0) * kCols + j];
-  vbase[lane * 4u + 1] = v[(row0 + 1) * kCols + j];
-  vbase[lane * 4u + 2] = v[(row0 + 2) * kCols + j];
-  vbase[lane * 4u + 3] = v[(row0 + 3) * kCols + j];
+  kbase[lane * 4u + 0u] = o0;
+  kbase[lane * 4u + 1u] = o1;
+  kbase[lane * 4u + 2u] = o2;
+  kbase[lane * 4u + 3u] = o3;
+  vbase[lane * 4u + 0u] = v[(row0 + 0) * kCols + j];
+  vbase[lane * 4u + 1u] = v[(row0 + 1) * kCols + j];
+  vbase[lane * 4u + 2u] = v[(row0 + 2) * kCols + j];
+  vbase[lane * 4u + 3u] = v[(row0 + 3) * kCols + j];
 }
 
 // ---------------------------------------------------------------------------
@@ -333,7 +368,7 @@ struct AttnU {
   uint layer;
   uint cap;
   float scale;
-  uint pad;
+  uint dec;  // 1: decode, publish the compact column-0 vector only
 };
 
 kernel void k_attn(device const AttnU& u [[buffer(0)]],
@@ -342,6 +377,7 @@ kernel void k_attn(device const AttnU& u [[buffer(0)]],
                    device float* out [[buffer(3)]],
                    device float* outc [[buffer(4)]],
                    device const uint* stepbuf [[buffer(5)]],
+                   device half* outh [[buffer(6)]],
                    uint2 tg [[threadgroup_position_in_grid]],
                    uint lane [[thread_index_in_simdgroup]]) {
   uint head = tg.x;
@@ -349,15 +385,17 @@ kernel void k_attn(device const AttnU& u [[buffer(0)]],
   uint step = stepbuf[kStepIndex];
   uint pos = stepbuf[kStepPos + step] + j;
   if (pos >= u.cap) return;
+  // grouped-query attention: two query heads share one KV head
+  uint kv_head = head >> 1;
   uint row0 = head * kHeadDim + lane * 4u;
   float q0 = q[(row0 + 0) * kCols + j];
   float q1 = q[(row0 + 1) * kCols + j];
   float q2 = q[(row0 + 2) * kCols + j];
   float q3 = q[(row0 + 3) * kCols + j];
 
-  device const float* kbase = kv + (uint(u.layer * 16u + head) * u.cap) * kHeadDim;
-  device const float* vbase = kv + (uint(u.layer * 16u + 8u + head) * u.cap) * kHeadDim;
-  float m = -INFINITY;
+  device const float* kbase = kv + (uint(u.layer * 16u + kv_head) * u.cap) * kHeadDim;
+  device const float* vbase = kv + (uint(u.layer * 16u + 8u + kv_head) * u.cap) * kHeadDim;
+  float m = -1.0e30f;
   float l = 0.0f;
   float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
   for (uint t = 0; t <= pos; ++t) {
@@ -376,10 +414,25 @@ kernel void k_attn(device const AttnU& u [[buffer(0)]],
     m = m_new;
   }
   float inv = 1.0f / l;
+  if (u.dec) {
+    // one query position: the strided tile stores cost a cache line per row, and
+    // nothing downstream of decode reads them
+    if (j == 0) {
+      outc[row0 + 0] = o0 * inv;
+      outc[row0 + 1] = o1 * inv;
+      outc[row0 + 2] = o2 * inv;
+      outc[row0 + 3] = o3 * inv;
+    }
+    return;
+  }
   out[(row0 + 0) * kCols + j] = o0 * inv;
   out[(row0 + 1) * kCols + j] = o1 * inv;
   out[(row0 + 2) * kCols + j] = o2 * inv;
   out[(row0 + 3) * kCols + j] = o3 * inv;
+  outh[(row0 + 0) * kCols + j] = half(o0 * inv * (1.0f / kActScale));
+  outh[(row0 + 1) * kCols + j] = half(o1 * inv * (1.0f / kActScale));
+  outh[(row0 + 2) * kCols + j] = half(o2 * inv * (1.0f / kActScale));
+  outh[(row0 + 3) * kCols + j] = half(o3 * inv * (1.0f / kActScale));
   if (j == 0) {
     outc[row0 + 0] = o0 * inv;
     outc[row0 + 1] = o1 * inv;
@@ -409,207 +462,240 @@ kernel void k_silu_mul(device const SiluU& u [[buffer(0)]],
   float g = gate[idx];
   float v = (g / (1.0f + exp(-g))) * up[idx];
   out[idx] = v;
-  outh[idx] = half(v);
+  outh[idx] = half(v * (1.0f / kActScale));
   if (col == 0) outc[row] = v;
 }
 
+// Decode: one thread per row, one column, compact output only.
+kernel void k_silu_mul_dec(device const SiluU& u [[buffer(0)]],
+                           device const float* gate [[buffer(1)]],
+                           device const float* up [[buffer(2)]],
+                           device float* outc [[buffer(3)]],
+                           uint gid [[thread_position_in_grid]]) {
+  uint row = gid;
+  if (row >= u.rows) return;
+  uint idx = row * kCols;
+  float g = gate[idx];
+  outc[row] = (g / (1.0f + exp(-g))) * up[idx];
+}
+
 // ---------------------------------------------------------------------------
-// Prefill GEMM over packed ternary weights.
+// Prefill GEMM over packed ternary weights: one dispatch per matrix.
 //
-// grid = (row_blocks, k_split); threadgroup = 32 lanes; each lane owns 4 rows x
-// ncols columns, so one 2-bit code feeds 12 or 16 multiply-accumulates while the
-// activation tile is loaded once. Partials per (row, col) per split land in scratch
-// and k_reduce adds them up (plus the residual).
+// grid = (rows / 64, 1, 1); threadgroup = 256 threads = 8 warps.
+//   * each lane owns 2 consecutive rows, so a warp instruction reads 1024 contiguous
+//     bytes of one 128-row k-block tile with a register footprint small enough to keep
+//     several threadgroups resident per core
+//   * warp w accumulates one eighth of K, so the K-splits meet in threadgroup memory
+//     instead of round-tripping partial sums through DRAM (and there is no k_reduce
+//     dispatch at all)
 //
-// k_gemm_f32 accumulates the whole K range in fp32: numerically identical to a
-// reference fp32 GEMM up to summation order.
-// k_gemm_h2 accumulates fp16 pairs inside one 64-weight block and flushes to fp32
-// after each block: about half the instructions, with a measured logit deviation
-// reported by test_lm (roughly the bf16 noise of the published backend).
+// k_gemm_h2 accumulates fp16 pairs inside one 64-weight block and flushes to fp32 per
+// block (about half the instructions, with a measured logit deviation reported by
+// test_lm); k_gemm_f32 accumulates the whole K range in fp32.
 
 struct GemmU {
   uint rows;
   uint k;
   uint kblocks;
-  uint chunk;   // k-blocks per split
+  uint chunk;   // k-blocks per warp (an eighth of K)
   uint woff;
   uint soff;
   uint residual;
   uint pad;
 };
 
-kernel void k_gemm_f32(device const GemmU& u [[buffer(0)]],
-                       device const uint* W [[buffer(1)]],
-                       device const float* S [[buffer(2)]],
-                       device const float* xf [[buffer(3)]],
-                       device float* part [[buffer(4)]],
-                       device const uint* stepbuf [[buffer(5)]],
-                       uint2 tg [[threadgroup_position_in_grid]],
-                       uint lane [[thread_index_in_simdgroup]]) {
-  uint block = tg.x;
-  uint kb_start = tg.y * u.chunk;
-  uint kb_end = min(kb_start + u.chunk, u.kblocks);
-  uint row0 = block * 128u + lane * 4u;
-  if (row0 >= u.rows) return;
-  uint ncols = stepbuf[kStepCols + stepbuf[kStepIndex]];
-  uint np = ncols / 4u;  // float4 groups actually used (2, 3 or 4)
+constant uint kGemmWarps = 8;
+constant uint kGemmRows = 32;       // rows per threadgroup
+constant uint kGemmRowsPerLane = 1;
 
-  float acc[4][16];
-#pragma unroll
-  for (uint r = 0; r < 4; ++r)
-#pragma unroll
-    for (uint c = 0; c < 16; ++c) acc[r][c] = 0.0f;
+template <bool EXACT>
+inline void gemm_fused(device const uint* W,
+                       device const ushort* S,
+                       device const float* xf,
+                       device const half* xh,
+                       device float* out,
+                       device const float* residual,
+                       device const GemmU& u,
+                       uint ncols,
+                       uint block,
+                       uint lane,
+                       uint warp,
+                       threadgroup float* tile) {
+  const uint local = lane * kGemmRowsPerLane;   // first row of this lane
+  const uint rb = block >> 2;                   // 128-row tile holding this block
+  const uint roff = (block & 3u) * kGemmRows + local;
+  const uint row0 = block * kGemmRows + local;  // global row
+  const uint np = EXACT ? (ncols / 4u) : (ncols / 2u);
+  const uint kb0 = warp * u.chunk;
+  const uint kb1 = kb0 + u.chunk;
 
-  device const uint* wtile =
-      W + u.woff + (block * u.kblocks + kb_start) * 512u + lane * 16u;
-  device const float* stile = S + u.soff + row0;
-  for (uint kb = kb_start; kb < kb_end; ++kb, wtile += 512u) {
-    uint4 w0 = *(device const uint4*)(wtile + 0u);
-    uint4 w1 = *(device const uint4*)(wtile + 4u);
-    uint4 w2 = *(device const uint4*)(wtile + 8u);
-    uint4 w3 = *(device const uint4*)(wtile + 12u);
-    uint g = (kb >> 1) * u.rows;
-    float sc[4] = {stile[g + 0u], stile[g + 1u], stile[g + 2u], stile[g + 3u]};
-    uint kk0 = kb << 6;
-    for (uint wi = 0; wi < 4; ++wi) {
-      uint d[4] = {w0[wi], w1[wi], w2[wi], w3[wi]};
-      uint base = (kk0 + wi * 16u) * kCols;
-      for (uint j = 0; j < 16; ++j, base += kCols) {
-        float4 a[4];
-#pragma unroll
-        for (uint p = 0; p < 4; ++p) {
-          a[p] = (p < np) ? *(device const float4*)(xf + base + p * 4u) : float4(0.0f);
-        }
-#pragma unroll
-        for (uint r = 0; r < 4; ++r) {
-          float cw = (float(int(d[r] & 3u)) - 1.0f) * sc[r];
-          d[r] >>= 2;
-#pragma unroll
-          for (uint p = 0; p < 4; ++p) {
-            acc[r][p * 4u + 0u] = fma(a[p].x, cw, acc[r][p * 4u + 0u]);
-            acc[r][p * 4u + 1u] = fma(a[p].y, cw, acc[r][p * 4u + 1u]);
-            acc[r][p * 4u + 2u] = fma(a[p].z, cw, acc[r][p * 4u + 2u]);
-            acc[r][p * 4u + 3u] = fma(a[p].w, cw, acc[r][p * 4u + 3u]);
-          }
-        }
-      }
-    }
-  }
-  uint pbase = tg.y * (u.rows * kCols) + row0 * kCols;
-#pragma unroll
-  for (uint r = 0; r < 4; ++r) {
-    if (row0 + r >= u.rows) break;
-    device float* dst = part + pbase + r * kCols;
-#pragma unroll
-    for (uint c = 0; c < 16; ++c) dst[c] = acc[r][c];
-  }
-}
+  device const uint* wrow = W + u.woff + rb * u.kblocks * 512u + roff * 4u;
+  device const ushort* srow = S + u.soff + row0;
 
-kernel void k_gemm_h2(device const GemmU& u [[buffer(0)]],
-                      device const uint* W [[buffer(1)]],
-                      device const float* S [[buffer(2)]],
-                      device const half* xh [[buffer(3)]],
-                      device float* part [[buffer(4)]],
-                      device const uint* stepbuf [[buffer(5)]],
-                      uint2 tg [[threadgroup_position_in_grid]],
-                      uint lane [[thread_index_in_simdgroup]]) {
-  uint block = tg.x;
-  uint kb_start = tg.y * u.chunk;
-  uint kb_end = min(kb_start + u.chunk, u.kblocks);
-  uint row0 = block * 128u + lane * 4u;
-  if (row0 >= u.rows) return;
-  uint ncols = stepbuf[kStepCols + stepbuf[kStepIndex]];
-  uint np = ncols / 2u;  // half2 groups actually used (2, 4, 6 or 8)
-
-  // fp32 accumulators live as column pairs so a half2 accumulator maps onto them
-  float accp[4][8][2];
+  float accp[kGemmRowsPerLane][8][2];
 #pragma unroll
-  for (uint r = 0; r < 4; ++r)
+  for (uint r = 0; r < kGemmRowsPerLane; ++r)
 #pragma unroll
     for (uint p = 0; p < 8; ++p) {
       accp[r][p][0] = 0.0f;
       accp[r][p][1] = 0.0f;
     }
 
-  device const uint* wtile =
-      W + u.woff + (block * u.kblocks + kb_start) * 512u + lane * 16u;
-  device const float* stile = S + u.soff + row0;
-  for (uint kb = kb_start; kb < kb_end; ++kb, wtile += 512u) {
-    uint4 w0 = *(device const uint4*)(wtile + 0u);
-    uint4 w1 = *(device const uint4*)(wtile + 4u);
-    uint4 w2 = *(device const uint4*)(wtile + 8u);
-    uint4 w3 = *(device const uint4*)(wtile + 12u);
+  for (uint kb = kb0; kb < kb1; ++kb) {
+    uint4 w[kGemmRowsPerLane];
+    device const uint* wtile = wrow + kb * 512u;
     uint g = (kb >> 1) * u.rows;
-    float sc[4] = {stile[g + 0u], stile[g + 1u], stile[g + 2u], stile[g + 3u]};
-    half2 h[4][8];
+    float sc[kGemmRowsPerLane];
 #pragma unroll
-    for (uint r = 0; r < 4; ++r)
+    for (uint r = 0; r < kGemmRowsPerLane; ++r) {
+      w[r] = *(device const uint4*)(wtile + r * 4u);
+      sc[r] = bf16_to_float(srow[g + r]);
+    }
+
+    // fp16 pairs: one half2 covers two columns of the same weight code
+    half2 h[kGemmRowsPerLane][8];
+#pragma unroll
+    for (uint r = 0; r < kGemmRowsPerLane; ++r)
 #pragma unroll
       for (uint p = 0; p < 8; ++p) h[r][p] = half2(0.0h);
+
     uint kk0 = kb << 6;
     for (uint wi = 0; wi < 4; ++wi) {
-      uint d[4] = {w0[wi], w1[wi], w2[wi], w3[wi]};
+      uint d[kGemmRowsPerLane];
+#pragma unroll
+      for (uint r = 0; r < kGemmRowsPerLane; ++r) d[r] = w[r][wi];
       uint base = (kk0 + wi * 16u) * kCols;
       for (uint j = 0; j < 16; ++j, base += kCols) {
-        half2 a[8];
+        if (EXACT) {
+          float4 a[4];
 #pragma unroll
-        for (uint p = 0; p < 8; ++p) {
-          a[p] = (p < np) ? *(device const half2*)(xh + base + p * 2u) : half2(0.0h);
-        }
+          for (uint p = 0; p < 4; ++p) {
+            a[p] = (p < np) ? *(device const float4*)(xf + base + p * 4u) : float4(0.0f);
+          }
 #pragma unroll
-        for (uint r = 0; r < 4; ++r) {
-          half cw = half(float(int(d[r] & 3u)) - 1.0f);
-          d[r] >>= 2;
-          half2 cc = half2(cw, cw);
+          for (uint r = 0; r < kGemmRowsPerLane; ++r) {
+            float cw = (float(int(d[r] & 3u)) - 1.0f) * sc[r];
+            d[r] >>= 2;
 #pragma unroll
-          for (uint p = 0; p < 8; ++p) h[r][p] += a[p] * cc;
+            for (uint p = 0; p < 4; ++p) {
+              accp[r][p * 2u][0] = fma(a[p].x, cw, accp[r][p * 2u][0]);
+              accp[r][p * 2u][1] = fma(a[p].y, cw, accp[r][p * 2u][1]);
+              accp[r][p * 2u + 1u][0] = fma(a[p].z, cw, accp[r][p * 2u + 1u][0]);
+              accp[r][p * 2u + 1u][1] = fma(a[p].w, cw, accp[r][p * 2u + 1u][1]);
+            }
+          }
+        } else {
+          // one 16-byte load covers 8 columns, so the whole padded row is 2 loads
+          uint4 xl = *(device const uint4*)(xh + base);
+          uint4 xr = *(device const uint4*)(xh + base + 8u);
+          half2 a[8] = {as_type<half2>(xl.x), as_type<half2>(xl.y), as_type<half2>(xl.z),
+                        as_type<half2>(xl.w), as_type<half2>(xr.x), as_type<half2>(xr.y),
+                        as_type<half2>(xr.z), as_type<half2>(xr.w)};
+#pragma unroll
+          for (uint r = 0; r < kGemmRowsPerLane; ++r) {
+            half cw = half(float(int(d[r] & 3u)) - 1.0f);
+            d[r] >>= 2;
+            half2 cc = half2(cw, cw);
+#pragma unroll
+            for (uint p = 0; p < 8; ++p) h[r][p] += a[p] * cc;
+          }
         }
       }
     }
+    if (!EXACT) {
 #pragma unroll
-    for (uint r = 0; r < 4; ++r) {
-      float s = sc[r];
+      for (uint r = 0; r < kGemmRowsPerLane; ++r) {
+        float s = sc[r] * kActScale;
 #pragma unroll
-      for (uint p = 0; p < 8; ++p) {
-        float2 f = float2(h[r][p]);
-        accp[r][p][0] = fma(f.x, s, accp[r][p][0]);
-        accp[r][p][1] = fma(f.y, s, accp[r][p][1]);
+        for (uint p = 0; p < 8; ++p) {
+          float2 v = float2(h[r][p]);
+          accp[r][p][0] = fma(v.x, s, accp[r][p][0]);
+          accp[r][p][1] = fma(v.y, s, accp[r][p][1]);
+        }
       }
     }
   }
-  uint pbase = tg.y * (u.rows * kCols) + row0 * kCols;
+
+  // K-split reduction in threadgroup memory: warp 0 stores its partial, warps 1..7 add
+  // theirs in turn, and the last warp writes the finished tile out.
+  if (warp == 0) {
 #pragma unroll
-  for (uint r = 0; r < 4; ++r) {
-    if (row0 + r >= u.rows) break;
-    device float* dst = part + pbase + r * kCols;
+    for (uint r = 0; r < kGemmRowsPerLane; ++r) {
+      uint idx = (local + r) * kCols;
 #pragma unroll
-    for (uint p = 0; p < 8; ++p) {
-      dst[p * 2u + 0u] = accp[r][p][0];
-      dst[p * 2u + 1u] = accp[r][p][1];
+      for (uint p = 0; p < 8; ++p) {
+        tile[idx + p * 2u + 0u] = accp[r][p][0];
+        tile[idx + p * 2u + 1u] = accp[r][p][1];
+      }
+    }
+  }
+  for (uint stage = 1; stage < kGemmWarps; ++stage) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (warp == stage) {
+#pragma unroll
+      for (uint r = 0; r < kGemmRowsPerLane; ++r) {
+        uint idx = (local + r) * kCols;
+#pragma unroll
+        for (uint p = 0; p < 8; ++p) {
+          tile[idx + p * 2u + 0u] += accp[r][p][0];
+          tile[idx + p * 2u + 1u] += accp[r][p][1];
+        }
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (warp == kGemmWarps - 1u) {
+#pragma unroll
+    for (uint r = 0; r < kGemmRowsPerLane; ++r) {
+      // the reduction tile is block-local; the residual and the output are global
+      uint idx = (local + r) * kCols;
+      uint gidx = (block * kGemmRows + local + r) * kCols;
+#pragma unroll
+      for (uint p = 0; p < 8; ++p) {
+        float v0 = tile[idx + p * 2u + 0u];
+        float v1 = tile[idx + p * 2u + 1u];
+        if (u.residual) {
+          v0 += residual[gidx + p * 2u + 0u];
+          v1 += residual[gidx + p * 2u + 1u];
+        }
+        out[gidx + p * 2u + 0u] = v0;
+        out[gidx + p * 2u + 1u] = v1;
+      }
     }
   }
 }
 
-// ---------------------------------------------------------------------------
-// Sum the k-split partials, optionally adding the residual stream.
+kernel void k_gemm_h2(device const GemmU& u [[buffer(0)]],
+                      device const uint* W [[buffer(1)]],
+                      device const ushort* S [[buffer(2)]],
+                      device const float* xf [[buffer(3)]],
+                      device const half* xh [[buffer(4)]],
+                      device float* out [[buffer(5)]],
+                      device const float* residual [[buffer(6)]],
+                      device const uint* stepbuf [[buffer(7)]],
+                      uint tgid [[threadgroup_position_in_grid]],
+                      uint lane [[thread_index_in_simdgroup]],
+                      uint warp [[simdgroup_index_in_threadgroup]],
+                      threadgroup float* tile [[threadgroup(0)]]) {
+  uint ncols = stepbuf[kStepCols + stepbuf[kStepIndex]];
+  gemm_fused<false>(W, S, xf, xh, out, residual, u, ncols, tgid, lane, warp, tile);
+}
 
-struct ReduceU {
-  uint rows;
-  uint splits;
-  uint residual;
-};
-
-kernel void k_reduce(device const ReduceU& u [[buffer(0)]],
-                     device const float* part [[buffer(1)]],
-                     device float* out [[buffer(2)]],
-                     device const float* residual [[buffer(3)]],
-                     uint gid [[thread_position_in_grid]]) {
-  uint total = u.rows * kCols;
-  if (gid >= total) return;
-  float sum = 0.0f;
-  for (uint s = 0; s < u.splits; ++s) sum += part[s * total + gid];
-  if (u.residual) sum += residual[gid];
-  out[gid] = sum;
+kernel void k_gemm_f32(device const GemmU& u [[buffer(0)]],
+                       device const uint* W [[buffer(1)]],
+                       device const ushort* S [[buffer(2)]],
+                       device const float* xf [[buffer(3)]],
+                       device const half* xh [[buffer(4)]],
+                       device float* out [[buffer(5)]],
+                       device const float* residual [[buffer(6)]],
+                       const device uint* stepbuf [[buffer(7)]],
+                       uint tgid [[threadgroup_position_in_grid]],
+                       uint lane [[thread_index_in_simdgroup]],
+                       uint warp [[simdgroup_index_in_threadgroup]],
+                       threadgroup float* tile [[threadgroup(0)]]) {
+  uint ncols = stepbuf[kStepCols + stepbuf[kStepIndex]];
+  gemm_fused<true>(W, S, xf, xh, out, residual, u, ncols, tgid, lane, warp, tile);
 }
 
 // ---------------------------------------------------------------------------
@@ -661,7 +747,6 @@ kernel void k_lm_head(device const LmU& u [[buffer(0)]],
       acc = fma(a.w, bf16_to_float(b.w), acc);
     }
   }
-  acc = simd_sum(acc);
   sh[warp * 32u + lane] = acc;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (warp == 0 && row < u.rows) {
@@ -747,7 +832,8 @@ kernel void k_sample_prep(device const SampleU& u [[buffer(0)]],
   if (k < u.rows) {
     uint lo = 0u, hi = 0xFFFFFFFFu;
     while (lo < hi) {
-      uint mid = lo + (hi - lo + 1u) / 2u;
+      // (hi - lo + 1) overflows when lo = 0 and hi = 0xFFFFFFFF
+      uint mid = lo + ((hi - lo) >> 1) + 1u;
       uint cnt = 0u;
       for (uint i = tid; i < u.rows; i += kThreads) {
         if (float_key(logits[i]) >= mid) ++cnt;
@@ -820,7 +906,7 @@ kernel void k_sample_draw(device const DrawU& u [[buffer(0)]],
                           threadgroup float* shv [[threadgroup(0)]],
                           threadgroup uint* shi [[threadgroup(1)]]) {
   if (tid < kDrawN) {
-    shv[tid] = (tid < u.count) ? candVal[tid] : -INFINITY;
+    shv[tid] = (tid < u.count) ? candVal[tid] : -1.0e30f;
     shi[tid] = (tid < u.count) ? candIdx[tid] : 0u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -848,7 +934,9 @@ kernel void k_sample_draw(device const DrawU& u [[buffer(0)]],
 
   if (tid == 0) {
     uint n = u.count;
-    float vmax = shv[n - 1];
+    // the ascending sort puts the count real candidates at the top of the padded list
+    const uint top = kDrawN - 1u;
+    float vmax = shv[top];
     float sum = 0.0f;
     for (uint i = 0; i < n; ++i) sum += exp(shv[i] - vmax);
     float inv = 1.0f / sum;
@@ -859,7 +947,7 @@ kernel void k_sample_draw(device const DrawU& u [[buffer(0)]],
     float cum = 0.0f;
     uint keep = 0u;
     for (uint d = 0; d < n; ++d) {
-      uint idx = n - 1u - d;
+      uint idx = top - d;
       float p = exp(shv[idx] - vmax) * inv;
       if (d > 0 && cum >= u.top_p) break;
       if (u.min_p > 0.0f && d > 0 && p < minp) break;
@@ -868,7 +956,7 @@ kernel void k_sample_draw(device const DrawU& u [[buffer(0)]],
     }
     if (keep == 0u) keep = 1u;
     float total = 0.0f;
-    for (uint d = 0; d < keep; ++d) total += exp(shv[n - 1u - d] - vmax);
+    for (uint d = 0; d < keep; ++d) total += exp(shv[top - d] - vmax);
     Rng rng;
     rng.state = (uint64_t(state[kStateRng]) << 32) | uint64_t(state[kStateRng + 1]);
     float r = rng.uniform() * total;
@@ -878,14 +966,14 @@ kernel void k_sample_draw(device const DrawU& u [[buffer(0)]],
     float acc = 0.0f;
     uint pick = keep - 1u;
     for (uint d = 0; d < keep; ++d) {
-      uint idx = n - 1u - d;
+      uint idx = top - d;
       acc += exp(shv[idx] - vmax);
       if (acc >= r) {
         pick = d;
         break;
       }
     }
-    uint idx = n - 1u - pick;
+    uint idx = top - pick;
     uint token = u.slice_start + shi[idx];
     out_token[0] = token;
     uint written = state[kStateGen];

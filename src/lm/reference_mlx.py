@@ -28,7 +28,8 @@ import sys
 
 import numpy as np
 
-PACKAGE = "/Users/ffrappo/works/scratch/realtime-kitten/pkg/unpacked"
+PACKAGE = os.environ.get("KITTENML_PACKAGE",
+                         "/Users/ffrappo/works/artifacts/realtime-kitten/pkg/unpacked")
 MODEL_DIR = "/Users/ffrappo/Models/kitten-tts-2-current"
 LM_DIR = os.path.join(MODEL_DIR, "lm")
 CHECKPOINT = os.path.join(LM_DIR, "model-ternary.safetensors")

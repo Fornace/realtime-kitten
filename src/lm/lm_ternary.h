@@ -122,11 +122,52 @@ class TernaryLM {
   std::vector<float> read_logits();
   std::vector<float> read_filtered_scores();
   std::vector<int32_t> read_candidates();
+  std::vector<float> read_candidate_scores();
   int32_t last_token();
 
   // Exact activation readback for element-wise parity checks.
   std::vector<float> read_hidden();       // residual stream, compact column 0
-  std::vector<float> read_activation(int which);  // 0 gate, 1 up, 2 act, 3 attn
+  // 0 gate, 1 up, 2 act, 3 attn, 4 residual x, 5 normed xn, 6 q, 7 k, 8 v, 9 compact norm
+  std::vector<float> read_activation(int which);
+  // Runs the first `count` dispatches of one decode step (diagnostics only).
+  void debug_run_decode_prefix(int count, int position = 0);
+  // Prefills an arbitrary token list from position 0 (diagnostics only), leaving the
+  // KV cursor after it.
+  void debug_prefill(const std::vector<int32_t>& ids, bool speaker_first);
+  // Reads KV rows [pos0, pos0+count) of one layer/head (diagnostics only).
+  std::vector<float> debug_read_kv(int layer, int head, int pos0, int count);
+  // Scans the whole KV cache: first non-finite element (index, or -1) and max |v|.
+  void debug_kv_scan(long* first_bad, double* max_abs);
+  // Runs embed plus `layers` decoder layers for one prefill chunk (diagnostics only).
+  void debug_prefill_layers(const std::vector<int32_t>& ids, int spec_count);
+  void debug_zero_activations();
+  void debug_zero_kv();
+  void debug_set_decode_token(int32_t token);
+  void debug_dump_specs();
+  double debug_bench_spec(int spec_index, int repetitions);
+  // Timing of the non-forward dispatches: 0 step_next (1 thread), 1 sample_prep,
+  // 2 sample_draw, 3 the whole decode forward list.
+  double debug_bench_dispatch(int which, int repetitions);
+  // Times the first `count` prefill dispatches of one 16-column chunk.
+  double debug_bench_pre_spec(int spec_index, int count, int repetitions);
+  // 0 input_layernorm, 1 post_attention_layernorm, 2 q_norm, 3 k_norm, 4 model.norm
+  std::vector<float> debug_read_norm(int which, int layer);
+
+  // Element-wise CPU cross-checks of the kernels on the loaded weights: embeddings,
+  // RMSNorm, one ternary GEMV row set and one prefill GEMM row set. Returns a report
+  // with the maximum absolute difference of each stage and whether each passed.
+  struct SelfCheck {
+    double embed_max_diff = 0.0;
+    double rmsnorm_max_diff = 0.0;
+    double gemv_max_diff = 0.0;
+    double gemv_rel = 0.0;
+  double gemv_gu_max_diff = 0.0;
+    double gemm_max_diff = 0.0;
+    double gemm_rel = 0.0;
+    bool ok = false;
+    std::string report;
+  };
+  SelfCheck self_check(int32_t token);
 
   Timings timings() const;
   size_t packed_weight_bytes() const;
