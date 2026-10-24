@@ -166,9 +166,10 @@ left context, carried harmonic phase and a 480-sample overlap cross-fade:
 Sample accounting is exact (396 tokens -> 380160 samples for every chunk size;
 one frame per chunk is re-synthesised inside the new context and cross-faded
 against the held-back tail). No NaNs, no clipping (peak 0.30-0.94 depending on
-voice and length), and the largest sample-to-sample step anywhere in a stream is
-0.054 against a 99.9th percentile of 0.040: a chunk seam produces nothing the
-waveform does not already do.
+voice and length). The seams carry no transients of their own: measured on a
+32-token stream at 8 tokens per chunk the local maximum sample-to-sample step at
+the three seams is 0.038-0.116, below the stream's own 99.9th percentile of
+0.183 (the loudest steps in the stream, 0.22-0.30, all sit inside chunks).
 
 ## Where the time goes, and the target
 
