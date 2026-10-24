@@ -114,9 +114,9 @@ frozen float32 module has:
 | quantity | fp64 exact | this port fp32 | this port fp16 | this port bf16 |
 |---|---|---|---|---|
 | `mu` maxdiff vs frozen | 4.9e-2 | 2.7e-2 | 8.9e-2 | 9.1e-2 |
-| mel maxdiff vs frozen | 0.261 | 0.340 | 0.348 | 0.420 |
-| mel rms vs frozen (signal rms 5.8) | 0.108 | 0.125 | 0.127 | 0.138 |
-| mel SNR vs frozen | 34.7 dB | 33.4 dB | 33.2 dB | 32.5 dB |
+| mel maxdiff vs frozen | 0.261 | 0.340 | 0.352 | 0.420 |
+| mel rms vs frozen (signal rms 5.8) | 0.108 | 0.125 | 0.128 | 0.138 |
+| mel SNR vs frozen | 34.7 dB | 33.4 dB | 33.1 dB | 32.5 dB |
 | waveform vs frozen | 0.997 corr | 6.9e-3 / 0.985 | 6.9e-3 / 0.985 | not measured |
 
 The flow is fp32-ill-conditioned, and that is not a property of this port: the
