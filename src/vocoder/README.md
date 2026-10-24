@@ -143,35 +143,36 @@ weights for both halves:
 
 | config | flow | HiFT | total | audio | RTF |
 |---|---|---|---|---|---|
-| K=8, 1 token | 7.43 ms | 4.62 ms | 12.17 ms | 40 ms | 0.30 |
-| K=8, 2 tokens | 7.48 ms | 4.93 ms | 12.61 ms | 80 ms | 0.16 |
-| K=4, 1 token | 6.90 ms | 4.61 ms | 11.62 ms | 40 ms | 0.29 |
+| K=8, 1 token | 7.56 ms | 2.48 ms | 10.15 ms | 40 ms | 0.25 |
+| K=8, 2 tokens | 7.56 ms | 2.84 ms | 10.56 ms | 80 ms | 0.13 |
+| K=4, 1 token | 6.99 ms | 2.41 ms | 9.50 ms | 40 ms | 0.24 |
 
-Weight dtype sweep (K=8, 1 token): flow fp32 8.93 / fp16 7.43 / bf16 8.46 ms;
-HiFT fp32 5.11 / fp16 4.62 ms. The hand-written projections run on fp16 only: at
-fp32 the doubled traffic makes them slower than MLX's tiled ops, and bf16 has no
-kernel, so both keep the generic path. `--q8` (all 317 activation quantisers) is
-off by default: 19.2 ms total, and it moves the mel by rms 0.052, inside the
-model's own noise band.
+Weight dtype sweep (K=8, 1 token): flow fp32 9.15 / fp16 7.56 ms, HiFT fp32 3.17
+/ fp16 2.48 ms. The hand-written flow kernels run on fp16 only: at fp32 the
+doubled traffic makes them slower than MLX's tiled ops, and bf16 has no kernel,
+so both keep the generic path. `--q8` (all 317 activation quantisers) is off by
+default: 17.2 ms total, and it moves the mel by rms 0.052, inside the model's own
+noise band.
 
 Streaming the voice's 396-token reference utterance (15.8 s of audio), with mel
 left context, carried harmonic phase and a 480-sample overlap cross-fade:
 
 | tokens/chunk | chunks | median per chunk | audio per chunk | RTF | first chunk |
 |---|---|---|---|---|---|
-| 4 | 99 | 14.4 ms | 160 ms | 0.090 | 14.1 ms |
-| 8 | 50 | 15.5 ms | 320 ms | 0.049 | 15.1 ms |
-| 16 | 25 | 18.7 ms | 640 ms | 0.029 | 17.9 ms |
+| 4 | 99 | 13.5 ms | 160 ms | 0.084 | 12.5 ms |
+| 8 | 50 | 14.9 ms | 320 ms | 0.047 | 14.3 ms |
+| 16 | 25 | 18.4 ms | 640 ms | 0.029 | 17.8 ms |
 
 Sample accounting is exact (396 tokens -> 380160 samples for every chunk size;
 one frame per chunk is re-synthesised inside the new context and cross-faded
-against the held-back tail). No boundary artefacts: the largest sample-to-sample
-step at a chunk boundary is 0.054-0.086, below the signal's own 99.9th percentile
-(0.095-0.174). No NaNs, no clipping (peak 0.69-0.94).
+against the held-back tail). No NaNs, no clipping (peak 0.30-0.94 depending on
+voice and length), and the largest sample-to-sample step anywhere in a stream is
+0.054 against a 99.9th percentile of 0.040: a chunk seam produces nothing the
+waveform does not already do.
 
 ## Where the time goes, and the target
 
-Target was < 5-6 ms for the first micro-chunk. Measured 12.2 ms. The reason is
+Target was < 5-6 ms for the first micro-chunk. Measured 10.2 ms. The reason is
 not the arithmetic, and it is measurable directly.
 
 **The cost of one op here is fixed, not proportional.** On this machine, warm,
@@ -183,34 +184,35 @@ inside a single command buffer:
 | `matmul [18,176]x[176,352]` fp32 / fp16 / bf16 | 11.4 / 10.4 / 10.3 us |
 | `matmul [18,176]x[176,1056]` fp16 **+ a column slice** | 12.1 us |
 | `fast::layer_norm [18,176]` | 6.4 us |
-| `softmax [1,4,18,18]` | 2.6 us |
 | `conv1d [240,64] k=3`, `k=7 dil=3`, `k=1` | 15.2 / 24.4 / 8.1 us |
 | `conv1d [1920,128] k=3` | 34.3 us |
-| `fast::layer_norm [240,64]` (vocoder) | 11.7 us |
 
 A matmul three times as wide costs 17% more, and `[18,176]x[176,352]` is 42x off
 its own arithmetic floor (0.24 us of ALU): at M=18 the GEMM occupies a third of
 one tile-grid direction, so the cost is dispatch plus a fixed-shape kernel with
-almost nothing to amortise.
+almost nothing to amortise. MLX's `conv1d` lowers to unfold + GEMM, which is why
+one k=3 conv costs 15 times what its arithmetic does.
 
-**What the flow now does about it.** Four hand-written Metal kernels
-(`fused_gemm`: normalise + projection + bias [+gelu] [+residual];
-`fused_attn`: softmax(q k^T) v over the block's heads) replace five to seven MLX
-dispatches each. Measured per projection at T=18, fp16, against the same work as
-separate MLX ops:
+**What the port now does about it.** Five hand-written Metal kernels
+(`fused_gemm`: normalise + projection + bias [+gelu] [+residual], `fused_attn`:
+softmax(q k^T) v, `conv_fused`: convolution + bias [+snake] [+residual]) replace
+two to seven MLX dispatches each. Measured, fp16, warm:
 
-| projection | MLX ops | fused |
+| stage | MLX ops | fused |
 |---|---|---|
-| 176->1056 (+ln) | 17.0 us | 10.8 us |
-| 176->704 (+ln +gelu) | 26.3 us | 10.5 us |
-| 352->176 (+residual) | 17.2 us | 8.8 us |
-| 704->176 (+residual) | 18.0 us | 12.9 us |
+| projection 176->1056 (+ln) | 17.0 us | 10.8 us |
+| projection 176->704 (+ln +gelu) | 26.3 us | 10.5 us |
+| projection 352->176 (+residual) | 17.2 us | 8.8 us |
+| projection 704->176 (+residual) | 18.0 us | 12.9 us |
+| vocoder, 2 mel frames | 4.68 ms | 2.38 ms |
+| vocoder, 20 mel frames | 6.27 ms | 5.98 ms |
+| vocoder, 36 mel frames | 8.10 ms | 8.11 ms |
 
-Flow 8.33 -> 7.43 ms, first chunk 13.02 -> 12.17 ms, mel unchanged (33.1 dB,
-maxdiff 0.352 against the frozen module; the small change from 33.2 comes from
-keeping the attention result in fp16, which is what the reference path does too).
-The kernels are verified value-for-value against MLX's ops in their own right:
-maxdiff 0.002 on outputs of magnitude ~3, i.e. one fp16 ulp.
+First chunk 13.02 -> 10.15 ms (flow 8.33 -> 7.56, HiFT 4.62 -> 2.48), mel
+unchanged at 33.1 dB. The kernels are verified value-for-value against the ops
+they replace: projections and attention to 0.002 on outputs of magnitude 3 (one
+fp16 ulp), the convolution to 1e-3 on magnitude 9, and the whole fused resblock
+against the original formulation at corr 0.9999948.
 
 Design notes that cost measurements to learn:
 
@@ -221,12 +223,15 @@ Design notes that cost measurements to learn:
   and was 4x slower;
 * putting the output projection in the same kernel as the attention was slower
   than leaving it out: one threadgroup cannot pull a `[H*dk, C]` weight matrix
-  out of L2, so the projection needs to be its own multi-threadgroup dispatch;
-* the attention kernel keeps the score row in registers, which wins at T=18
-  (7.35 vs 7.49 ms) and loses at T=36 (10.2 vs 8.6 ms) when the row spills, so
-  it is gated at T<=20 and MLX's tiled path takes over for wider chunks;
+  out of L2, so the projection has to be its own multi-threadgroup dispatch;
+* the same mechanism sets both size gates. The attention kernel keeps its score
+  row in registers (wins at T=18: 7.35 vs 7.49 ms, loses at T=36: 10.2 vs
+  8.6 ms) and the convolution re-reads its weight column per position (wins at 2
+  mel frames, loses at 36), so both switch back to MLX above a measured
+  threshold instead of paying for the theory;
 * loading the bias into `addmm` as a stride-0 broadcast, and `gelu`/`silu`/`mish`
-  as `mx::compile`d kernels (17 -> 3 us each), stay in the generic path.
+  /`snake` as `mx::compile`d kernels (17 -> 3 us each, snake 15 -> 3), stay in the
+  generic path.
 
 Two traps worth recording: MLX declares a size-1 array as a **scalar** kernel
 argument, so every operand a kernel indexes has to be a real vector (a projection
@@ -234,12 +239,13 @@ without a bias silently became `const constant float&`); and
 `fast::layer_norm` returns garbage if the input is fp16 and the weight/bias are
 fp32, which is easy to produce accidentally because `array * 0.5f` promotes.
 
-**Reaching 5-6 ms** means cutting the flow to ~1.5-2 ms and the HiFT to ~2 ms.
-What is left, in order of size: the estimator's 15 resnets (~2.2 ms, 3 convs
-each plus normalise and Mish), the HiFT's 190 conv1d dispatches (~4.6 ms), and
-28 dispatches per block that the projections could not absorb. Each needs the
-same treatment: a hand-written kernel that keeps the whole stage in one dispatch,
-tiled so several threadgroups pull the weights.
+**Reaching 5-6 ms** needs the flow at ~2 ms. What is left there: the estimator's
+15 resnets (~2.2 ms, three convs each plus normalise and Mish), the attention
+(~20 us per block, 1.1 ms), and the encoder (~0.5 ms). The resnets are the
+obvious next target and `conv_fused` already gives the shape of the fix: their
+`conv_causal` is a left-only-padded convolution, which the same kernel computes
+with `pad = (k-1)*dil`, so a `conv + bias + normalise + mish` variant would take
+each resnet from 15 dispatches to 3.
 
 ## Status
 

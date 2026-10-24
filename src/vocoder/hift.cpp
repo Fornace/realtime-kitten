@@ -11,7 +11,10 @@
 
 #include "hift.h"
 
+#include <mlx/fast.h>
 #include <mlx/mlx.h>
+#include <functional>
+#include <map>
 
 #include <cmath>
 #include <cstdio>
@@ -55,11 +58,132 @@ array transpose_weight(const array& w) {
   return mx::transpose(w, {1, 2, 0});
 }
 
+// Snake activation: x + inv * sin(x*alpha)^2, five elementwise ops as written and
+// called 18 times per resblock. Compiled into one kernel: 15 -> 3 us per call.
 array snake(const array& x, const array& alpha, const array& inv, int channels) {
-  array a = mx::reshape(mx::astype(alpha, x.dtype()), {1, 1, channels});
-  array i = mx::reshape(mx::astype(inv, x.dtype()), {1, 1, channels});
-  array s = mx::sin(mx::multiply(x, a));
-  return mx::add(x, mx::multiply(i, mx::multiply(s, s)));
+  static std::map<int, std::function<std::vector<array>(const std::vector<array>&)>> cache;
+  auto it = cache.find(channels);
+  if (it == cache.end())
+    it = cache
+             .emplace(channels,
+                      mx::compile([channels](const std::vector<array>& in) {
+                        array a = mx::reshape(in[1], {1, 1, channels});
+                        array i = mx::reshape(in[2], {1, 1, channels});
+                        array s = mx::sin(mx::multiply(in[0], a));
+                        return std::vector<array>{
+                            mx::add(in[0], mx::multiply(i, mx::multiply(s, s)))};
+                      }))
+             .first;
+  return it->second({x, mx::astype(alpha, x.dtype()), mx::astype(inv, x.dtype())})[0];
+}
+
+// ------------------------------------------------------- fused convolution
+// y[t, o] = sum_{k, c} x[t + k*dil - pad, c] * w[o, k, c] + b[o], then an
+// optional snake activation and an optional residual, in one dispatch.
+//
+// MLX's conv1d costs 15.2 us at [240,64] k=3 and 34.3 us at [1920,128] k=3 for
+// 0.6-1.4 us of arithmetic: it lowers to unfold + GEMM. The vocoder's 54
+// resblock convs are ~1 ms of that, and this kernel replaces the conv, the bias
+// add and the snake (three dispatches, 20-37 us) with one.
+struct ConvKey {
+  int T, cin, cout, ks, dil, pad, snake, resid, dt;
+  bool operator<(const ConvKey& o) const {
+    if (T != o.T) return T < o.T;
+    if (cin != o.cin) return cin < o.cin;
+    if (cout != o.cout) return cout < o.cout;
+    if (ks != o.ks) return ks < o.ks;
+    if (dil != o.dil) return dil < o.dil;
+    if (pad != o.pad) return pad < o.pad;
+    if (snake != o.snake) return snake < o.snake;
+    if (resid != o.resid) return resid < o.resid;
+    return dt < o.dt;
+  }
+};
+
+std::string conv_src(const ConvKey& c, const char* ty) {
+  std::string s = R"(
+  constexpr int TT = __TT__, CIN = __CIN__, COUT = __COUT__;
+  constexpr int KS = __KS__, DIL = __DIL__, PAD = __PAD__;
+  constexpr int SNAKE = __SNAKE__, RESID = __RESID__;
+  const int gid = thread_position_in_grid.x;
+  const int t = gid / COUT;
+  const int o = gid - t * COUT;
+  if (t >= TT) return;
+  float acc = float(k_b[o]);
+  const int wbase = o * (KS * CIN);
+  for (int k = 0; k < KS; ++k) {
+    const int ts = t + k * DIL - PAD;
+    if (ts < 0 || ts >= TT) continue;
+    const int xbase = ts * CIN;
+    const int wrow = wbase + k * CIN;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    int c = 0;
+    for (; c + 3 < CIN; c += 4) {
+      a0 += float(k_x[xbase + c + 0]) * float(k_w[wrow + c + 0]);
+      a1 += float(k_x[xbase + c + 1]) * float(k_w[wrow + c + 1]);
+      a2 += float(k_x[xbase + c + 2]) * float(k_w[wrow + c + 2]);
+      a3 += float(k_x[xbase + c + 3]) * float(k_w[wrow + c + 3]);
+    }
+    for (; c < CIN; ++c) a0 += float(k_x[xbase + c]) * float(k_w[wrow + c]);
+    acc += (a0 + a1) + (a2 + a3);
+  }
+  if (SNAKE) {
+    const float sv = sin(acc * float(k_alpha[o]));
+    acc = acc + float(k_inv[o]) * sv * sv;
+  }
+  if (RESID) acc += float(k_xres[gid]);
+  k_out[gid] = __TY__(acc);
+)";
+  auto sub = [&s](const std::string& k, const std::string& v) {
+    for (size_t i = s.find(k); i != std::string::npos; i = s.find(k, i + v.size()))
+      s.replace(i, k.size(), v);
+  };
+  sub("__TT__", std::to_string(c.T));
+  sub("__CIN__", std::to_string(c.cin));
+  sub("__COUT__", std::to_string(c.cout));
+  sub("__KS__", std::to_string(c.ks));
+  sub("__DIL__", std::to_string(c.dil));
+  sub("__PAD__", std::to_string(c.pad));
+  sub("__SNAKE__", std::to_string(c.snake));
+  sub("__RESID__", std::to_string(c.resid));
+  sub("__TY__", ty);
+  return s;
+}
+
+// x [1,T,cin] channels-last, w [cout, ks, cin]; alpha/inv only used when snake.
+array conv_fused(const array& x, const array& w, const array& b, const array& alpha,
+                 const array& inv, int pad, int dil, const array* resid, bool snake_on) {
+  const int T = x.shape(1), cin = x.shape(2), cout = w.shape(0), ks = w.shape(1);
+  static std::map<ConvKey, mx::fast::CustomKernelFunction> cache;
+  ConvKey key{T, cin, cout, ks, dil, pad, int(snake_on), resid ? 1 : 0,
+              int(x.dtype() == mx::float16 ? 0 : 1)};
+  auto it = cache.find(key);
+  if (it == cache.end()) {
+    const char* ty = x.dtype() == mx::float16 ? "half" : "float";
+    std::string name = "voc_conv_t" + std::to_string(T) + "_" + std::to_string(cin) + "_" +
+                       std::to_string(cout) + "_k" + std::to_string(ks) + "d" +
+                       std::to_string(dil) + "p" + std::to_string(pad) + "_" +
+                       std::to_string(key.snake) + std::to_string(key.resid) + "_" + ty;
+    it = cache
+             .emplace(key, mx::fast::metal_kernel(
+                               name, {"k_x", "k_w", "k_b", "k_alpha", "k_inv", "k_xres"},
+                               {"k_out"}, conv_src(key, ty), "", true, false))
+             .first;
+  }
+  static std::map<std::pair<int, int>, array> zeros;
+  auto z = [&](int n) {
+    auto zi = zeros.find({n, key.dt});
+    if (zi == zeros.end())
+      zi = zeros.emplace(std::pair<int, int>{n, key.dt}, mx::zeros({n}, x.dtype())).first;
+    return zi->second;
+  };
+  const array& a = snake_on ? alpha : z(cout);
+  const array& i2 = snake_on ? inv : z(cout);
+  const array& r = resid ? *resid : z(T * cout);
+  const long threads = long(T) * long(cout);
+  return it->second({x, w, b, a, i2, r}, {{1, T, cout}}, {x.dtype()},
+                    {int(((threads + 127) / 128) * 128), 1, 1}, {128, 1, 1}, {},
+                    std::nullopt, false, mx::default_stream(mx::Device::gpu))[0];
 }
 
 inline array leaky(const array& x, float slope) {
@@ -311,14 +435,33 @@ struct HiFT::Impl {
     return t.shape()[1];
   }
 
-  // one resblock: 3 x (snake -> conv(dil) -> snake -> conv(1)) with residual
+  // One resblock: 3 x (snake -> conv(dil) -> snake -> conv(1)) with residual.
+  //
+  // The fused path folds a convolution with its bias, its snake and the residual
+  // into one dispatch (three per step instead of five). It wins while the
+  // sequence is short and loses once it is long: every thread re-reads the
+  // [k, cin] weight column of its output channel, so the weight traffic grows
+  // with the number of positions. The gate below is the measured crossover
+  // (T*channels, see the numbers there); MLX's unfold+GEMM takes over above it.
   array resblock(const array& x, const Weight* c, const std::vector<array>& alpha,
                  const std::vector<array>& inv, int channels) {
     static const int kDil[3] = {1, 3, 5};
+    // 50000 is the measured optimum: on the whole vocoder, 2 mel frames
+    // 4.68 -> 2.38 ms, 20 frames 6.27 -> 5.98 ms, 36 frames 8.10 -> 8.11 ms.
+    const long span = long(x.shape(1)) * long(channels);
+    const bool fused = span <= 50000;
     array h = x;
     for (int k = 0; k < 3; ++k) {
       int kk = c[2 * k].w.shape(1);
       int pad = (kk * kDil[k] - kDil[k]) / 2;
+      if (fused) {
+        array t = conv_fused(snake(h, alpha[2 * k], inv[2 * k], channels), c[2 * k].w,
+                             c[2 * k].b, alpha[2 * k + 1], inv[2 * k + 1], pad, kDil[k],
+                             nullptr, true);
+        h = conv_fused(t, c[2 * k + 1].w, c[2 * k + 1].b, alpha[2 * k], inv[2 * k],
+                       c[2 * k + 1].w.shape(1) / 2, 1, &h, false);
+        continue;
+      }
       array t = snake(h, alpha[2 * k], inv[2 * k], channels);
       t = conv(t, c[2 * k].w, c[2 * k].b, pad, kDil[k]);
       t = snake(t, alpha[2 * k + 1], inv[2 * k + 1], channels);
@@ -338,10 +481,13 @@ struct HiFT::Impl {
     array x = mel_in;
     for (int i = 0; i < 5; ++i) {
       x = conv(x, f0[i].w, f0[i].b, 1);
-      // ELU(alpha=1): x if x > 0 else exp(x) - 1
-      array pos = mx::maximum(x, array(0.0f, x.dtype()));
-      array neg = mx::minimum(mx::expm1(x), array(0.0f, x.dtype()));
-      x = mx::add(pos, neg);
+      // ELU(alpha=1): x if x > 0 else exp(x) - 1, as one compiled kernel
+      static auto elu = mx::compile([](const std::vector<array>& in) {
+        return std::vector<array>{
+            mx::add(mx::maximum(in[0], array(0.0f, in[0].dtype())),
+                    mx::minimum(mx::expm1(in[0]), array(0.0f, in[0].dtype())))};
+      });
+      x = elu({x})[0];
     }
     array f0a = mx::abs(
         mx::squeeze(mx::add(mx::matmul(x, cls.w), cls.b), -1));
