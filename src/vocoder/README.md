@@ -143,12 +143,12 @@ weights for both halves:
 
 | config | flow | HiFT | total | audio | RTF |
 |---|---|---|---|---|---|
-| K=8, 1 token | 7.19 ms | 2.35 ms | 9.64 ms | 40 ms | 0.24 |
-| K=8, 2 tokens | 7.33 ms | 2.77 ms | 10.30 ms | 80 ms | 0.13 |
-| K=4, 1 token | 6.65 ms | 2.37 ms | 9.11 ms | 40 ms | 0.23 |
+| K=8, 1 token | 6.78 ms | 2.44 ms | 9.31 ms | 40 ms | 0.23 |
+| K=8, 2 tokens | 6.91 ms | 2.89 ms | 10.00 ms | 80 ms | 0.13 |
+| K=4, 1 token | 6.44 ms | 2.42 ms | 8.97 ms | 40 ms | 0.22 |
 
-Weight dtype sweep (K=8, 1 token): flow fp32 8.86 / fp16 7.19 ms, HiFT fp32 3.17
-/ fp16 2.35 ms. The hand-written flow kernels run on fp16 only: at fp32 the
+Weight dtype sweep (K=8, 1 token): flow fp32 8.86 / fp16 6.78 ms, HiFT fp32 3.17
+/ fp16 2.44 ms. The hand-written flow kernels run on fp16 only: at fp32 the
 doubled traffic makes them slower than MLX's tiled ops, and bf16 has no kernel,
 so both keep the generic path. `--q8` (all 317 activation quantisers) is off by
 default: 17.2 ms total, and it moves the mel by rms 0.052, inside the model's own
@@ -159,9 +159,9 @@ left context, carried harmonic phase and a 480-sample overlap cross-fade:
 
 | tokens/chunk | chunks | median per chunk | audio per chunk | RTF | first chunk |
 |---|---|---|---|---|---|
-| 4 | 99 | 13.0 ms | 160 ms | 0.081 | 12.7 ms |
-| 8 | 50 | 14.4 ms | 320 ms | 0.045 | 13.9 ms |
-| 16 | 25 | 17.9 ms | 640 ms | 0.028 | 17.5 ms |
+| 4 | 99 | 12.8 ms | 160 ms | 0.080 | 11.9 ms |
+| 8 | 50 | 14.6 ms | 320 ms | 0.046 | 14.4 ms |
+| 16 | 25 | 18.1 ms | 640 ms | 0.028 | 17.6 ms |
 
 Sample accounting is exact (396 tokens -> 380160 samples for every chunk size;
 one frame per chunk is re-synthesised inside the new context and cross-faded
@@ -172,7 +172,7 @@ waveform does not already do.
 
 ## Where the time goes, and the target
 
-Target was < 5-6 ms for the first micro-chunk. Measured 9.6 ms. The reason is
+Target was < 5-6 ms for the first micro-chunk. Measured 9.3 ms. The reason is
 not the arithmetic, and it is measurable directly.
 
 **The cost of one op here is fixed, not proportional.** On this machine, warm,
@@ -209,8 +209,8 @@ two to seven MLX dispatches each. Measured, fp16, warm:
 | vocoder, 36 mel frames | 8.10 ms | 8.11 ms |
 | estimator conv (causal, +bias) | 2 dispatches | 1 |
 
-First chunk 13.02 -> 9.64 ms (flow 8.33 -> 7.19, HiFT 4.62 -> 2.35), mel
-unchanged: 33.2 dB, maxdiff 0.348. The kernels are verified value-for-value against the ops
+First chunk 13.02 -> 9.31 ms (flow 8.33 -> 6.78, HiFT 4.62 -> 2.44), mel
+unchanged: 33.2 dB, maxdiff 0.344. The kernels are verified value-for-value against the ops
 they replace: projections and attention to 0.002 on outputs of magnitude 3 (one
 fp16 ulp), the convolution to 1e-3 on magnitude 9, and the whole fused resblock
 against the original formulation at corr 0.9999948.
@@ -220,8 +220,14 @@ Design notes that cost measurements to learn:
 * one thread per output, no shared staging. A tiled GEMM with a 16x32 tile and
   32-wide k blocks lost 2.9 us per k-block to staging and barriers, and came out
   slower than MLX at every shape;
-* each thread covering four rows (to reuse a weight column) spilled registers
-  and was 4x slower;
+* each thread covering two rows (to halve the weight re-reads) was 2% slower and
+  four rows was 4x slower: extra accumulators cost more than the traffic they
+  save. One warp per output column with the lanes walking the rows (weight
+  element broadcast, no re-read at all) was 6% slower, because 14 of the 32
+  lanes idle and every weight element becomes its own load;
+* the attention kernel is now one warp per (head, row) with the head dimension
+  split across lanes and three SIMD-group reductions (max, normaliser, weighted
+  sum): 20 -> 12 us per block;
 * putting the output projection in the same kernel as the attention was slower
   than leaving it out: one threadgroup cannot pull a `[H*dk, C]` weight matrix
   out of L2, so the projection has to be its own multi-threadgroup dispatch;
@@ -240,13 +246,12 @@ without a bias silently became `const constant float&`); and
 `fast::layer_norm` returns garbage if the input is fp16 and the weight/bias are
 fp32, which is easy to produce accidentally because `array * 0.5f` promotes.
 
-**Reaching 5-6 ms** needs the flow at ~3.5 ms. What is left there, in measured
-order: the attention kernel at ~20 us per block (1.1 ms, and it is occupancy
-bound: 18 of 128 lanes active per head), the estimator's 15 resnets (~1.8 ms,
-now 3 dispatches per conv), and the ~28 dispatches per block the projections
-could not absorb (~1.5 ms). The attention wants a warp per (head, row) with the
-head dimension split across lanes and a warp reduction, which is the one place
-where the current "one thread per output" rule stops applying.
+**Reaching 5-6 ms** needs the flow at ~3 ms. What is left there, in measured
+order: the four projections (~43 us per block, 2.4 ms, bandwidth bound at the
+projection's 18x weight re-read - the variants that fix the traffic all lose
+more to instruction count), the estimator's 15 resnets (~2.4 ms, 3 dispatches
+per conv: fusing normalise and Mish into `conv_fused` as a second phase is the
+concrete next step), and the attention (~12 us per block, 0.7 ms).
 
 ## Status
 

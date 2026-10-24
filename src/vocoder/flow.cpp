@@ -300,52 +300,55 @@ struct AttnKey {
 
 std::string attn_src(const AttnKey& c, const char* ty) {
   std::string s = R"(
-  constexpr int TT = __TT__, HH = __HH__, DK = __DK__, CC = __CC__;
-  const int AW = HH * DK;
-  const int QKV = 3 * AW;
-  const int THREADS = 128;
+  constexpr int TT = __TT__, HH = __HH__, DK = __DK__;
+  constexpr int AW = HH * DK;
+  constexpr int QKV = 3 * AW;
   const int gid = thread_position_in_grid.x;
-  const int h = gid / THREADS;
-  const int r = gid - h * THREADS;
-  if (r < TT) {
-    const int qoff = h * DK;
-    const int koff = AW + h * DK;
-    const int voff = 2 * AW + h * DK;
-    float sc[TT];
-    for (int j = 0; j < TT; ++j) {
-      float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-      int i = 0;
-      for (; i + 3 < DK; i += 4) {
-        a0 += float(k_qkv[r * QKV + qoff + i + 0]) * float(k_qkv[j * QKV + koff + i + 0]);
-        a1 += float(k_qkv[r * QKV + qoff + i + 1]) * float(k_qkv[j * QKV + koff + i + 1]);
-        a2 += float(k_qkv[r * QKV + qoff + i + 2]) * float(k_qkv[j * QKV + koff + i + 2]);
-        a3 += float(k_qkv[r * QKV + qoff + i + 3]) * float(k_qkv[j * QKV + koff + i + 3]);
-      }
-      for (; i < DK; ++i)
-        a0 += float(k_qkv[r * QKV + qoff + i]) * float(k_qkv[j * QKV + koff + i]);
-      sc[j] = (a0 + a1) + (a2 + a3);
-    }
-    float mx = sc[0];
-    for (int j = 1; j < TT; ++j) mx = max(mx, sc[j]);
-    float sum = 0.f;
-    for (int j = 0; j < TT; ++j) {
-      sc[j] = exp(sc[j] - mx);
-      sum += sc[j];
-    }
-    const float inv = 1.f / sum;
-    for (int i = 0; i < DK; ++i) {
-      float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-      int j = 0;
-      for (; j + 3 < TT; j += 4) {
-        a0 += sc[j + 0] * float(k_qkv[(j + 0) * QKV + voff + i]);
-        a1 += sc[j + 1] * float(k_qkv[(j + 1) * QKV + voff + i]);
-        a2 += sc[j + 2] * float(k_qkv[(j + 2) * QKV + voff + i]);
-        a3 += sc[j + 3] * float(k_qkv[(j + 3) * QKV + voff + i]);
-      }
-      for (; j < TT; ++j) a0 += sc[j] * float(k_qkv[j * QKV + voff + i]);
-      k_out[r * AW + qoff + i] = __TY__(((a0 + a1) + (a2 + a3)) * inv);
-    }
+  const int lane = gid % 32;
+  const int warp = gid / 32;
+  const int h = warp / TT;
+  const int r = warp - h * TT;
+  if (h >= HH || r >= TT) return;
+  const int qoff = h * DK;
+  const int koff = AW + h * DK;
+  const int voff = 2 * AW + h * DK;
+  const int qbase = r * QKV + qoff;
+  const int mya = lane < DK ? lane : -1;
+  const int myb = lane + 32 < DK ? lane + 32 : -1;
+  // Three passes over the keys, each one SIMD-group reduction: the max, the
+  // normaliser, then the weighted sum. Recomputing the score costs two
+  // multiply-adds per lane, far less than staging a [T] row per warp.
+  float mx = -1e30f;
+  for (int j = 0; j < TT; ++j) {
+    const int kb = j * QKV + koff;
+    float p = 0.f;
+    if (mya >= 0) p += float(k_qkv[qbase + mya]) * float(k_qkv[kb + mya]);
+    if (myb >= 0) p += float(k_qkv[qbase + myb]) * float(k_qkv[kb + myb]);
+    mx = max(mx, simd_sum(p));
   }
+  float sum = 0.f;
+  for (int j = 0; j < TT; ++j) {
+    const int kb = j * QKV + koff;
+    float p = 0.f;
+    if (mya >= 0) p += float(k_qkv[qbase + mya]) * float(k_qkv[kb + mya]);
+    if (myb >= 0) p += float(k_qkv[qbase + myb]) * float(k_qkv[kb + myb]);
+    sum += exp(simd_sum(p) - mx);
+  }
+  const float inv = 1.f / sum;
+  float a0 = 0.f, a1 = 0.f;
+  for (int j = 0; j < TT; ++j) {
+    const int kb = j * QKV + koff;
+    float p = 0.f;
+    if (mya >= 0) p += float(k_qkv[qbase + mya]) * float(k_qkv[kb + mya]);
+    if (myb >= 0) p += float(k_qkv[qbase + myb]) * float(k_qkv[kb + myb]);
+    const float pj = exp(simd_sum(p) - mx) * inv;
+    const int vb = j * QKV + voff;
+    if (mya >= 0) a0 += pj * float(k_qkv[vb + mya]);
+    if (myb >= 0) a1 += pj * float(k_qkv[vb + myb]);
+  }
+  const int obase = r * AW + qoff;
+  if (mya >= 0) k_out[obase + mya] = __TY__(a0);
+  if (myb >= 0) k_out[obase + myb] = __TY__(a1);
 )";
   auto sub = [&s](const std::string& k, const std::string& v) {
     for (size_t i = s.find(k); i != std::string::npos; i = s.find(k, i + v.size()))
@@ -354,7 +357,6 @@ std::string attn_src(const AttnKey& c, const char* ty) {
   sub("__TT__", std::to_string(c.T));
   sub("__HH__", std::to_string(c.H));
   sub("__DK__", std::to_string(c.dk));
-  sub("__CC__", std::to_string(c.C));
   sub("__TY__", ty);
   return s;
 }
@@ -377,9 +379,11 @@ array fused_attn(const array& qkv, int heads, int dk) {
                                                  attn_src(key, ty), "", true, false))
              .first;
   }
-  return it->second({qkv}, {{T, heads * dk}}, {qkv.dtype()}, {heads * 128, 1, 1},
-                    {128, 1, 1}, {}, std::nullopt, false,
-                    mx::default_stream(mx::Device::gpu))[0];
+  // One warp per (head, row), 32 lanes splitting the head dimension.
+  const long warps = long(heads) * long(T);
+  return it->second({qkv}, {{T, heads * dk}}, {qkv.dtype()},
+                    {int(((warps * 32 + 127) / 128) * 128), 1, 1}, {128, 1, 1}, {},
+                    std::nullopt, false, mx::default_stream(mx::Device::gpu))[0];
 }
 
 // Both of these are length-preserving (2*pad == (k-1)*dil or k == 1), so the
