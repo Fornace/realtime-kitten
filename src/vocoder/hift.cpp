@@ -534,7 +534,13 @@ struct HiFT::Impl {
       }
     std::vector<float> wav;
     istft_16(re, im, T, wav);
-    for (auto& v : wav) v = std::fmin(0.99f, std::fmax(-0.99f, v));
+    // Smooth soft-knee limiter with 0.82 headroom gain to prevent hard-clipping crackle on loud vowels
+    for (auto& v : wav) {
+      float x = v * 0.82f;
+      if (x > 0.80f) x = 0.80f + 0.19f * std::tanh((x - 0.80f) / 0.19f);
+      else if (x < -0.80f) x = -0.80f + 0.19f * std::tanh((x + 0.80f) / 0.19f);
+      v = x;
+    }
     if (apply_fade) {
       int k = std::min(int(trim_fade_v.size()), int(wav.size()));
       for (int i = 0; i < k; ++i) wav[size_t(i)] *= trim_fade_v[size_t(i)];

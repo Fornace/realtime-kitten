@@ -91,7 +91,7 @@ extern "C" rtk_engine_t* rtk_engine_create(const rtk_config_t* cfg, char* err_bu
   try {
     kitten::TernaryLM::Options lm_opts;
     lm_opts.metallib = eng->metallib_path;
-    lm_opts.exact_prefill = false;
+    lm_opts.exact_prefill = true;
     lm_opts.verbose = false;
     eng->lm.load(eng->model_dir + "/lm/model-ternary.safetensors", lm_opts);
     eng->lm.load_tokenizer(eng->model_dir + "/lm/tokenizer.json");
@@ -198,16 +198,15 @@ extern "C" bool rtk_synthesize_stream(rtk_engine_t* eng, const char* text_utf8,
     std::string txt(text_utf8);
     const double t_start = now_ms();
 
-    // Strip only [bracket] emotion labels so they are never read as English words in Italian,
-    // while keeping <laugh>, <giggle>, <sigh>, <gasp>, (((emphasis))) and ALWAYS enabling
-    // Kitten-TTS 2's {emo: 1} expressive mode (temperature=0.9, top_p=0.9)!
+    // Strip [bracket] labels, ensure terminal punctuation (as in official kitten::terminate),
+    // and enable {emo: 1} when expression markup (<laugh>, <giggle>, <sigh>, <gasp>, (((...)))) is present!
     {
       std::string cleaned;
       cleaned.reserve(txt.size());
       for (size_t i = 0; i < txt.size();) {
         if (txt[i] == '[') {
           size_t close = txt.find(']', i + 1);
-          if (close != std::string::npos && close - i <= 24) {
+          if (close != std::string::npos && close - i <= 32) {
             i = close + 1;
             while (i < txt.size() && txt[i] == ' ') i++;
             continue;
@@ -215,15 +214,31 @@ extern "C" bool rtk_synthesize_stream(rtk_engine_t* eng, const char* text_utf8,
         }
         cleaned.push_back(txt[i++]);
       }
-      if (!cleaned.empty()) txt = cleaned;
+      while (!cleaned.empty() && static_cast<unsigned char>(cleaned.back()) <= 0x20) {
+        cleaned.pop_back();
+      }
+      int alpha_count = 0;
+      for (unsigned char c : cleaned) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 0xC0) alpha_count++;
+      }
+      if (alpha_count < 2) {
+        if (out_metrics) *out_metrics = m;
+        return true;
+      }
+      char last = cleaned.back();
+      if (last != '.' && last != '!' && last != '?' && last != '>') {
+        cleaned.push_back('.');
+      }
+      txt = cleaned;
     }
 
     if (!(eng->prefilled_ready && eng->prefilled_text == txt)) {
+      bool expr = has_expression_markup(txt);
       kitten::DecodeSettings ds = eng->lm.settings();
-      ds.temperature = 0.9f;
-      ds.top_p = 0.9f;
+      ds.temperature = expr ? 0.9f : 0.85f;
+      ds.top_p = expr ? 0.9f : 0.85f;
       eng->lm.set_settings(ds);
-      eng->lm.prefill_text(txt, eng->emo_tokens);
+      eng->lm.prefill_text(txt, expr ? eng->emo_tokens : std::vector<int32_t>{});
       m.text_prefill_ms = eng->lm.timings().text_prefill_ms;
     } else {
       m.text_prefill_ms = 0.0;

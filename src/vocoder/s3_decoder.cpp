@@ -338,7 +338,8 @@ struct S3Decoder::Impl {
     if (!pending_tokens.empty()) {
       std::vector<int> rem = std::move(pending_tokens);
       pending_tokens.clear();
-      out = emit_chunk(rem, {});
+      // Pass 3 copies of S3 silence token 4299 as right lookahead (matching official decoder.cpp)
+      out = emit_chunk(rem, {4299, 4299, 4299});
     }
     out.insert(out.end(), tail.begin(), tail.end());
     tail.clear();
