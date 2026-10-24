@@ -2,3 +2,4 @@ build/
 models/*.bin
 models/*.manifest
 models/*.pt
+__pycache__/

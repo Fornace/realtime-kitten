@@ -47,7 +47,7 @@ struct Weight {
 array conv(const array& x, const array& w, const array& b, int pad, int dil = 1,
            int stride = 1) {
   array y = mx::conv1d(x, w, stride, pad, dil, 1);
-  return mx::add(y, mx::reshape(b, {1, 1, -1}));
+  return mx::add(y, mx::reshape(mx::astype(b, x.dtype()), {1, 1, -1}));
 }
 
 // PyTorch ConvTranspose1d(weight [in,out,K]) -> MLX [out,K,in].
@@ -56,14 +56,14 @@ array transpose_weight(const array& w) {
 }
 
 array snake(const array& x, const array& alpha, const array& inv, int channels) {
-  array a = mx::reshape(alpha, {1, 1, channels});
-  array i = mx::reshape(inv, {1, 1, channels});
+  array a = mx::reshape(mx::astype(alpha, x.dtype()), {1, 1, channels});
+  array i = mx::reshape(mx::astype(inv, x.dtype()), {1, 1, channels});
   array s = mx::sin(mx::multiply(x, a));
   return mx::add(x, mx::multiply(i, mx::multiply(s, s)));
 }
 
 inline array leaky(const array& x, float slope) {
-  return mx::maximum(x, mx::multiply(x, array(slope)));
+  return mx::maximum(x, mx::multiply(x, array(slope, x.dtype())));
 }
 
 inline float window_hann(int n) {
@@ -156,9 +156,18 @@ array from_vec(const std::vector<float>& v, std::vector<int> shape) {
   return array(v.data(), std::move(sh), mx::float32);
 }
 
+mx::Dtype dtype_of(const std::string& name) {
+  if (name == "f16" || name == "fp16") return mx::float16;
+  if (name == "bf16") return mx::bfloat16;
+  return mx::float32;
+}
+
 }  // namespace
 
 struct HiFT::Impl {
+  mx::Dtype dt = mx::float32;        // compute dtype
+  mx::Dtype file_dt = mx::float32;   // dtype the blob is stored in
+  std::string dtype_name = "f32";
   std::map<std::string, std::vector<float>> raw;
   std::map<std::string, std::vector<int>> shape;
   Weight f0[5], cls, lin, pre, post;
@@ -182,20 +191,35 @@ struct HiFT::Impl {
   array arr(const std::string& n) const {
     auto it = raw.find(n);
     if (it == raw.end()) throw std::runtime_error("missing weight " + n);
-    return from_vec(it->second, shape.at(n));
+    array a = from_vec(it->second, shape.at(n));
+    if (dt != mx::float32) a = mx::astype(a, dt);
+    return a;
   }
-  void load(const std::string& bin, const std::string& manifest) {
+  void load(const std::string& bin, const std::string& manifest,
+            const std::string& dtype_override) {
     std::ifstream f(manifest);
     if (!f) throw std::runtime_error("cannot open " + manifest);
     std::string name, line;
     std::vector<std::pair<std::string, std::vector<int>>> order;
     while (std::getline(f, line)) {
+      if (line.empty()) continue;
       std::istringstream ss(line);
       ss >> name;
+      if (name == "@dtype") {
+        ss >> dtype_name;
+        dt = dtype_of(dtype_name);
+        continue;
+      }
+      if (name == "@arch" || name == "@norm_input") continue;
       std::vector<int> s;
       int d;
       while (ss >> d) s.push_back(d);
       order.emplace_back(name, s);
+    }
+    file_dt = dt;
+    if (!dtype_override.empty()) {
+      dtype_name = dtype_override;
+      dt = dtype_of(dtype_override);
     }
     std::ifstream bf(bin, std::ios::binary);
     if (!bf) throw std::runtime_error("cannot open " + bin);
@@ -203,12 +227,32 @@ struct HiFT::Impl {
       size_t numel = 1;
       for (int d : s) numel *= size_t(d);
       std::vector<float> v(numel);
-      bf.read(reinterpret_cast<char*>(v.data()), sizeof(float) * numel);
-      if (!bf) throw std::runtime_error("short read for " + n);
+      if (file_dt == mx::float32) {
+        bf.read(reinterpret_cast<char*>(v.data()), long(sizeof(float) * numel));
+        if (!bf) throw std::runtime_error("short read for " + n);
+      } else {
+        std::vector<uint16_t> h(numel);
+        bf.read(reinterpret_cast<char*>(h.data()), long(2 * numel));
+        if (!bf) throw std::runtime_error("short read for " + n);
+        if (file_dt == mx::float16) {
+          for (size_t i = 0; i < numel; ++i) {
+            mx::float16_t hv;
+            std::memcpy(&hv, &h[i], 2);
+            v[i] = float(hv);
+          }
+        } else {
+          for (size_t i = 0; i < numel; ++i) {
+            uint32_t u = uint32_t(h[i]) << 16;
+            std::memcpy(&v[i], &u, 4);
+          }
+        }
+      }
       raw[n] = std::move(v);
       shape[n] = s;
     }
     bind();
+    raw.clear();
+    shape.clear();
   }
 
   Weight mk(const std::string& n, bool transposed = false) {
@@ -295,8 +339,8 @@ struct HiFT::Impl {
     for (int i = 0; i < 5; ++i) {
       x = conv(x, f0[i].w, f0[i].b, 1);
       // ELU(alpha=1): x if x > 0 else exp(x) - 1
-      array pos = mx::maximum(x, array(0.0f));
-      array neg = mx::minimum(mx::expm1(x), array(0.0f));
+      array pos = mx::maximum(x, array(0.0f, x.dtype()));
+      array neg = mx::minimum(mx::expm1(x), array(0.0f, x.dtype()));
       x = mx::add(pos, neg);
     }
     array f0a = mx::abs(
@@ -337,6 +381,7 @@ struct HiFT::Impl {
     }
     array srca = from_vec(src, {1, kHarm, L});
     array t = mx::transpose(srca, {0, 2, 1});            // [1,L,9]
+    if (dt != mx::float32) t = mx::astype(t, dt);
     t = mx::tanh(mx::add(mx::matmul(t, lin.w), lin.b));
     std::vector<float> s = to_vec(mx::squeeze(t, -1));   // [L]
     if (getenv("HIFT_DUMP")) {
@@ -363,11 +408,14 @@ struct HiFT::Impl {
 
   std::vector<float> decode(const std::vector<float>& mel, int frames,
                             const std::vector<float>& phase_rand,
-                            const std::vector<float>& noise, bool apply_fade) {
-    std::vector<float> phase_acc, uv;
+                            const std::vector<float>& noise, bool apply_fade,
+                            std::vector<float>* stream) {
+    std::vector<float> phase_acc_local, uv;
+    std::vector<float>& phase_acc = stream ? *stream : phase_acc_local;
     std::vector<float> s_stft;
     // input mel is channel-major [80, frames]; MLX conv is channels-last
     array melc = mx::transpose(from_vec(mel, {1, 80, frames}), {0, 2, 1});
+    if (dt != mx::float32) melc = mx::astype(melc, dt);
     source(melc, frames, noise, s_stft, phase_acc, uv, phase_rand.data());
     int L = frames * 480;
     int sfd = 1 + (L + 2 * 8 - kNfft) / kHop;
@@ -378,6 +426,7 @@ struct HiFT::Impl {
       std::fprintf(stderr, "dumped s_stft [%d x %d]\n", 2 * kBins, sfd);
     }
     array sa = mx::transpose(from_vec(s_stft, {1, 2 * kBins, sfd}), {0, 2, 1});
+    if (dt != mx::float32) sa = mx::astype(sa, dt);
 
     static const int kUp[3] = {8, 5, 3};
     static const int kUpPad[3] = {4, 3, 2};
@@ -389,7 +438,7 @@ struct HiFT::Impl {
     for (int s = 0; s < 3; ++s) {
       x = leaky(x, 0.1f);
       x = mx::conv_transpose1d(x, st[s].up.w, kUp[s], kUpPad[s]);
-      x = mx::add(x, mx::reshape(st[s].up.b, {1, 1, -1}));
+      x = mx::add(x, mx::reshape(mx::astype(st[s].up.b, x.dtype()), {1, 1, -1}));
       if (s == 2) {
         // reflection pad (1, 0) along time
         mx::Shape sh = x.shape();
@@ -410,7 +459,7 @@ struct HiFT::Impl {
         acc = mx::add(
             acc, resblock(x, st[s].r[j], st[s].r_alpha[j], st[s].r_inv[j], kCh[s]));
       }
-      x = mx::multiply(acc, array(1.0f / 3.0f));
+      x = mx::multiply(acc, array(1.0f / 3.0f, x.dtype()));
     }
     x = leaky(x, 0.01f);
     x = conv(x, post.w, post.b, 3);
@@ -443,19 +492,23 @@ struct HiFT::Impl {
   }
 };
 
+const std::string& HiFT::dtype() const { return impl_->dtype_name; }
+
 HiFT::HiFT() : impl_(new Impl) {}
 HiFT::~HiFT() { delete impl_; }
 
-HiFT* HiFT::load(const std::string& bin, const std::string& manifest) {
+HiFT* HiFT::load(const std::string& bin, const std::string& manifest,
+                 const std::string& dtype) {
   auto* h = new HiFT;
-  h->impl_->load(bin, manifest);
+  h->impl_->load(bin, manifest, dtype);
   return h;
 }
 
 std::vector<float> HiFT::decode(const std::vector<float>& mel, int frames,
                                 const std::vector<float>& phase_rand,
-                                const std::vector<float>& noise, bool fade) {
-  return impl_->decode(mel, frames, phase_rand, noise, fade);
+                                const std::vector<float>& noise, bool fade,
+                                std::vector<float>* stream) {
+  return impl_->decode(mel, frames, phase_rand, noise, fade, stream);
 }
 
 }  // namespace vocoder

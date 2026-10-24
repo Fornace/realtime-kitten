@@ -33,6 +33,8 @@ torch.set_grad_enabled(False)
 ap = argparse.ArgumentParser()
 ap.add_argument('--plan', required=True, help='plan directory from export_decoder_plan.py')
 ap.add_argument('--out', default='models/hift', help='output basename for .bin/.manifest')
+ap.add_argument('--dtype', default='f32', choices=['f32', 'f16', 'bf16'],
+                help='weight storage dtype (f16/bf16 halve the traffic)')
 args = ap.parse_args()
 D = args.plan
 
@@ -202,13 +204,20 @@ for _si, _st in enumerate(out['stages']):
 add('post.w', out['conv_post'][0]); add('post.b', out['conv_post'][1])
 assert _ai == len(out['snakes'])
 os.makedirs(os.path.dirname(args.out) or '.', exist_ok=True)
-np.concatenate([t.numpy().reshape(-1) for _, t in items]).astype('float32').tofile(
-    args.out + '.bin')
+_flat = np.concatenate([t.numpy().reshape(-1) for _, t in items])
+if args.dtype == 'f32':
+    _flat.astype('float32').tofile(args.out + '.bin')
+elif args.dtype == 'f16':
+    _flat.astype('<f2').tofile(args.out + '.bin')
+else:
+    (_flat.astype('<f4').view('<u4') >> 16).astype('<u2').tofile(args.out + '.bin')
 with open(args.out + '.manifest', 'w') as _mf:
+    _mf.write('@dtype %s\n' % args.dtype)
+    _mf.write('@arch %s\n' % json.dumps({'vocoder': 'hift', 'n_fft': 16, 'hop': 4}))
     for _n, _t in items:
         _mf.write(_n + ' ' + ' '.join(str(d) for d in _t.shape) + '\n')
-print('wrote %s.bin (%d tensors, %.1f MB)' % (
-    args.out, len(items), sum(t.numel() for _, t in items) * 4 / 1e6))
+print('wrote %s.bin (%d tensors, %.1f MB, %s)' % (
+    args.out, len(items), os.path.getsize(args.out + '.bin') / 1e6, args.dtype))
 print('saved structural HiFT weights')
 
 # ---------------------------------------------------------------- verify
