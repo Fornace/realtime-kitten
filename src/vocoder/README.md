@@ -228,6 +228,11 @@ Design notes that cost measurements to learn:
 * the attention kernel is now one warp per (head, row) with the head dimension
   split across lanes and three SIMD-group reductions (max, normaliser, weighted
   sum): 20 -> 12 us per block;
+* the convolution's gate is empirically tuned, not derived. Gating on bytes of
+  weight traffic per position instead (T * sizeof(w)) looks right and is wrong:
+  it sends the vocoder's 360 KB weight matrices back to unfold+GEMM (2.39 ->
+  3.81 ms at 2 mel frames, 8.46 -> 10.88 at 36) because they stay resident in
+  L2, so the nominal traffic is not memory traffic;
 * putting the output projection in the same kernel as the attention was slower
   than leaving it out: one threadgroup cannot pull a `[H*dk, C]` weight matrix
   out of L2, so the projection has to be its own multi-threadgroup dispatch;
