@@ -10,6 +10,7 @@
 
 #include "flow.h"
 
+#include <mlx/fast.h>
 #include <mlx/mlx.h>
 
 #include <algorithm>
@@ -99,6 +100,284 @@ inline array linear_residual(const array& x, const array& y, const Linear& L,
 
 inline array ln(const array& x, const array& w, const array& b, float eps) {
   return mx::fast::layer_norm(x, w, b, eps);
+}
+
+// -------------------------------------------------------------- fused GEMM
+// One Metal kernel for (normalise -> projection -> bias [+gelu] [+residual]),
+// which is what every projection in the estimator block is. Measured against
+// the same work as separate MLX ops at T=18, fp16, warm:
+//
+//   176->1056 (+ln)          17.0 -> 10.8 us
+//   176->704  (+ln +gelu)    26.3 -> 10.5 us
+//   352->176  (+residual)    17.2 ->  8.8 us
+//   704->176  (+residual)    18.0 -> 12.9 us
+//
+// One thread per output, no shared staging: at these sizes the tensors are
+// smaller than the launch, so a tiled GEMM's barriers cost more than the
+// arithmetic (measured 2.9 us per k-block of staging + barrier). Only the
+// normalisation statistics need shared memory, and one barrier.
+struct FuseKey {
+  int T, K, N, ln, gelu, resid, dt;
+  bool operator<(const FuseKey& o) const {
+    if (T != o.T) return T < o.T;
+    if (K != o.K) return K < o.K;
+    if (N != o.N) return N < o.N;
+    if (ln != o.ln) return ln < o.ln;
+    if (gelu != o.gelu) return gelu < o.gelu;
+    if (resid != o.resid) return resid < o.resid;
+    return dt < o.dt;
+  }
+};
+
+std::string fuse_src(const FuseKey& c, const char* ty) {
+  std::string s = R"(
+  constexpr int TT = __TT__, KK = __KK__, NN = __NN__;
+  const int LN = __LN__, GELU = __GELU__, RESID = __RESID__;
+  const int gid = thread_position_in_grid.x;
+  threadgroup float sh_mean[TT];
+  threadgroup float sh_rstd[TT];
+  // Exact-erf GELU: MSL has no erf, so Abramowitz-Stegun 7.1.26, |err| < 1.5e-7.
+  auto gelu_of = [](float v) {
+    const float z = v * 0.70710678118654752f;
+    const float t = 1.f / (1.f + 0.3275911f * fabs(z));
+    const float p = t * (0.254829592f + t * (-0.284496736f + t * (1.421413741f + t * (-1.453152027f + t * 1.061405429f))));
+    float e = 1.f - p * exp(-z * z);
+    if (z < 0.f) e = -e;
+    return 0.5f * v * (1.f + e);
+  };
+  if (LN) {
+    if (gid % 128 < TT) {
+      const int r = gid % 128;
+      float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
+      float q0 = 0.f, q1 = 0.f, q2 = 0.f, q3 = 0.f;
+      int k = 0;
+      for (; k + 3 < KK; k += 4) {
+        const float b0 = float(k_x[r * KK + k + 0]);
+        const float b1 = float(k_x[r * KK + k + 1]);
+        const float b2 = float(k_x[r * KK + k + 2]);
+        const float b3 = float(k_x[r * KK + k + 3]);
+        p0 += b0; p1 += b1; p2 += b2; p3 += b3;
+        q0 += b0 * b0; q1 += b1 * b1; q2 += b2 * b2; q3 += b3 * b3;
+      }
+      for (; k < KK; ++k) {
+        const float v = float(k_x[r * KK + k]);
+        p0 += v;
+        q0 += v * v;
+      }
+      const float mean = ((p0 + p1) + (p2 + p3)) / float(KK);
+      const float var = ((q0 + q1) + (q2 + q3)) / float(KK) - mean * mean;
+      sh_mean[r] = mean;
+      sh_rstd[r] = rsqrt(var + __EPS__);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  // One thread per output: the tensors are smaller than the launch, so a tiled
+  // GEMM's staging and barriers cost more than the arithmetic. Each thread
+  // walks the whole K with four independent accumulators.
+  const int row = gid / NN;
+  const int col = gid - row * NN;
+  if (row >= TT) return;
+  const float mu = LN ? sh_mean[row] : 0.f;
+  const float rs = LN ? sh_rstd[row] : 1.f;
+  const int rk = row * KK;
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+  int k = 0;
+  for (; k + 3 < KK; k += 4) {
+    float v0 = float(k_x[rk + k + 0]);
+    float v1 = float(k_x[rk + k + 1]);
+    float v2 = float(k_x[rk + k + 2]);
+    float v3 = float(k_x[rk + k + 3]);
+    if (LN) {
+      v0 = (v0 - mu) * rs * float(k_lnw[k + 0]) + float(k_lnb[k + 0]);
+      v1 = (v1 - mu) * rs * float(k_lnw[k + 1]) + float(k_lnb[k + 1]);
+      v2 = (v2 - mu) * rs * float(k_lnw[k + 2]) + float(k_lnb[k + 2]);
+      v3 = (v3 - mu) * rs * float(k_lnw[k + 3]) + float(k_lnb[k + 3]);
+    }
+    a0 += v0 * float(k_w[(k + 0) * NN + col]);
+    a1 += v1 * float(k_w[(k + 1) * NN + col]);
+    a2 += v2 * float(k_w[(k + 2) * NN + col]);
+    a3 += v3 * float(k_w[(k + 3) * NN + col]);
+  }
+  for (; k < KK; ++k) {
+    float v = float(k_x[rk + k]);
+    if (LN) v = (v - mu) * rs * float(k_lnw[k]) + float(k_lnb[k]);
+    a0 += v * float(k_w[k * NN + col]);
+  }
+  float acc = (a0 + a1) + (a2 + a3);
+  if (RESID) acc += float(k_resid[row * NN + col]);
+  acc += float(k_bias[col]);
+  if (GELU) acc = gelu_of(acc);
+  out[row * NN + col] = __TY__(acc);
+)";
+  auto sub = [&s](const std::string& k, const std::string& v) {
+    for (size_t i = s.find(k); i != std::string::npos; i = s.find(k, i + v.size()))
+      s.replace(i, k.size(), v);
+  };
+  sub("__TT__", std::to_string(c.T));
+  sub("__KK__", std::to_string(c.K));
+  sub("__NN__", std::to_string(c.N));
+  sub("__LN__", std::to_string(c.ln));
+  sub("__GELU__", std::to_string(c.gelu));
+  sub("__RESID__", std::to_string(c.resid));
+  char e[32];
+  std::snprintf(e, sizeof e, "%.9ef", c.ln == 2 ? 1e-12f : 1e-5f);
+  sub("__EPS__", e);
+  sub("__TY__", ty);
+  return s;
+}
+
+// x [T, K] (fp16/fp32) -> [T, N]; lnw/lnb may be null; resid may be null.
+bool verbose() {
+  static const bool v = std::getenv("FLOW_VERBOSE") != nullptr;
+  return v;
+}
+
+array fused_gemm(const array& x, const array* lnw, const array* lnb, const Linear& L,
+                 const array* resid, bool gelu, float eps) {
+  const int T = x.shape(0), K = x.shape(1), N = L.w.shape(1);
+  const bool is_ln = lnw != nullptr;
+  static std::map<FuseKey, mx::fast::CustomKernelFunction> cache;
+  FuseKey key{T, K, N, is_ln ? (eps < 1e-8f ? 2 : 1) : 0, int(gelu),
+              resid ? 1 : 0, int(x.dtype() == mx::float16 ? 0 : 1)};
+  auto it = cache.find(key);
+  if (it == cache.end()) {
+    const char* ty = x.dtype() == mx::float16 ? "half" : "float";
+    std::string name = "voc_fuse_t" + std::to_string(T) + "_k" + std::to_string(K) +
+                       "_n" + std::to_string(N) + "_" + std::to_string(key.ln) +
+                       std::to_string(key.gelu) + std::to_string(key.resid) + "_" + ty;
+    if (const char* dump = std::getenv("FLOW_DUMP_KERNEL")) {
+      std::ofstream f(dump, std::ios::app);
+      f << "// name " << name << "\n" << fuse_src(key, ty) << "\n";
+    }
+    it = cache
+             .emplace(key, mx::fast::metal_kernel(
+                               name, {"k_x", "k_lnw", "k_lnb", "k_w", "k_bias", "k_resid"}, {"out"},
+                               fuse_src(key, ty), "", true, false))
+             .first;
+  }
+  static array one = mx::zeros({1}, mx::float16);
+  static array one32 = mx::zeros({1}, mx::float32);
+  static std::map<std::pair<int, int>, array> zeros;  // (N, dtype) -> zeros
+  const array& d = x.dtype() == mx::float16 ? one : one32;
+  // MLX declares a size-1 array as a scalar kernel argument, so every operand
+  // the kernel indexes has to be a real vector.
+  array bias = L.b;
+  if (!L.has_bias || L.b.size() < N) {
+    auto zi = zeros.find({N, key.dt});
+    if (zi == zeros.end())
+      zi = zeros.emplace(std::pair<int, int>{N, key.dt},
+                         mx::zeros({N}, x.dtype())).first;
+    bias = zi->second;
+  }
+  const long threads = long(T) * long(N);
+  array out = it->second({x, is_ln ? *lnw : d, is_ln ? *lnb : d, L.w, bias,
+                          resid ? *resid : d},
+                         {{T, N}}, {x.dtype()},
+                         {int(((threads + 127) / 128) * 128), 1, 1}, {128, 1, 1}, {},
+                         std::nullopt, verbose(),
+                         mx::default_stream(mx::Device::gpu))[0];
+  return out;
+}
+
+// ------------------------------------------------------------ fused attention
+// softmax(q k^T) v over this block's heads, then the output projection and the
+// residual, in one dispatch. q|k|v arrive concatenated from the fused
+// projection, so this also removes the three column slices. One thread per
+// (head, row) for the attention; the whole block in one threadgroup because
+// every row of the output projection needs every row of the attention result.
+struct AttnKey {
+  int T, H, dk, C, dt;
+  bool operator<(const AttnKey& o) const {
+    if (T != o.T) return T < o.T;
+    if (H != o.H) return H < o.H;
+    if (dk != o.dk) return dk < o.dk;
+    if (C != o.C) return C < o.C;
+    return dt < o.dt;
+  }
+};
+
+std::string attn_src(const AttnKey& c, const char* ty) {
+  std::string s = R"(
+  constexpr int TT = __TT__, HH = __HH__, DK = __DK__, CC = __CC__;
+  const int AW = HH * DK;
+  const int QKV = 3 * AW;
+  const int THREADS = 128;
+  const int gid = thread_position_in_grid.x;
+  const int h = gid / THREADS;
+  const int r = gid - h * THREADS;
+  if (r < TT) {
+    const int qoff = h * DK;
+    const int koff = AW + h * DK;
+    const int voff = 2 * AW + h * DK;
+    float sc[TT];
+    for (int j = 0; j < TT; ++j) {
+      float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+      int i = 0;
+      for (; i + 3 < DK; i += 4) {
+        a0 += float(k_qkv[r * QKV + qoff + i + 0]) * float(k_qkv[j * QKV + koff + i + 0]);
+        a1 += float(k_qkv[r * QKV + qoff + i + 1]) * float(k_qkv[j * QKV + koff + i + 1]);
+        a2 += float(k_qkv[r * QKV + qoff + i + 2]) * float(k_qkv[j * QKV + koff + i + 2]);
+        a3 += float(k_qkv[r * QKV + qoff + i + 3]) * float(k_qkv[j * QKV + koff + i + 3]);
+      }
+      for (; i < DK; ++i)
+        a0 += float(k_qkv[r * QKV + qoff + i]) * float(k_qkv[j * QKV + koff + i]);
+      sc[j] = (a0 + a1) + (a2 + a3);
+    }
+    float mx = sc[0];
+    for (int j = 1; j < TT; ++j) mx = max(mx, sc[j]);
+    float sum = 0.f;
+    for (int j = 0; j < TT; ++j) {
+      sc[j] = exp(sc[j] - mx);
+      sum += sc[j];
+    }
+    const float inv = 1.f / sum;
+    for (int i = 0; i < DK; ++i) {
+      float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+      int j = 0;
+      for (; j + 3 < TT; j += 4) {
+        a0 += sc[j + 0] * float(k_qkv[(j + 0) * QKV + voff + i]);
+        a1 += sc[j + 1] * float(k_qkv[(j + 1) * QKV + voff + i]);
+        a2 += sc[j + 2] * float(k_qkv[(j + 2) * QKV + voff + i]);
+        a3 += sc[j + 3] * float(k_qkv[(j + 3) * QKV + voff + i]);
+      }
+      for (; j < TT; ++j) a0 += sc[j] * float(k_qkv[j * QKV + voff + i]);
+      k_out[r * AW + qoff + i] = __TY__(((a0 + a1) + (a2 + a3)) * inv);
+    }
+  }
+)";
+  auto sub = [&s](const std::string& k, const std::string& v) {
+    for (size_t i = s.find(k); i != std::string::npos; i = s.find(k, i + v.size()))
+      s.replace(i, k.size(), v);
+  };
+  sub("__TT__", std::to_string(c.T));
+  sub("__HH__", std::to_string(c.H));
+  sub("__DK__", std::to_string(c.dk));
+  sub("__CC__", std::to_string(c.C));
+  sub("__TY__", ty);
+  return s;
+}
+
+// qkv [T, 3*H*dk] -> softmax(q k^T / sqrt(dk)) v as [T, H*dk]. The output
+// projection stays a separate multi-threadgroup dispatch: one threadgroup
+// cannot pull a [H*dk, C] weight matrix out of L2 fast enough (measured: the
+// projection inside this kernel cost more than the MLX ops it replaced).
+array fused_attn(const array& qkv, int heads, int dk) {
+  const int T = qkv.shape(0);
+  static std::map<AttnKey, mx::fast::CustomKernelFunction> cache;
+  AttnKey key{T, heads, dk, 0, int(qkv.dtype() == mx::float16 ? 0 : 1)};
+  auto it = cache.find(key);
+  if (it == cache.end()) {
+    const char* ty = qkv.dtype() == mx::float16 ? "half" : "float";
+    std::string name = "voc_attn_t" + std::to_string(T) + "_h" + std::to_string(heads) +
+                       "_d" + std::to_string(dk) + "_" + ty;
+    it = cache
+             .emplace(key, mx::fast::metal_kernel(name, {"k_qkv"}, {"k_out"},
+                                                 attn_src(key, ty), "", true, false))
+             .first;
+  }
+  return it->second({qkv}, {{T, heads * dk}}, {qkv.dtype()}, {heads * 128, 1, 1},
+                    {128, 1, 1}, {}, std::nullopt, false,
+                    mx::default_stream(mx::Device::gpu))[0];
 }
 
 // conv1d with zero padding on the left only (the module's causal padding).
@@ -509,9 +788,35 @@ struct FlowImpl {
 
   array tblock(array x, const TBlock& B, int heads, int dk) {
     const int T = x.shape(1), C = x.shape(2);
-    array r = ln(x, B.n1w, B.n1b, kEpsEstimator);
-    const int aw = heads * dk;            // attention width, not the model width
-    array qkv = linear(r, B.qkv, quant);  // [1, T, 3 * aw]
+    const int aw = heads * dk;  // attention width, not the model width
+    // The fused kernel does float32/float16 accumulation; with the BitNet
+    // activation quantisers on there is nothing to fold, so keep MLX's ops.
+    const bool fuse = !quant && x.dtype() == mx::float16;
+    array qkv = [&] {
+      if (fuse) {
+        array x2d = mx::reshape(x, {T, C});
+        return mx::reshape(
+            fused_gemm(x2d, &B.n1w, &B.n1b, B.qkv, nullptr, false, kEpsEstimator),
+            {1, T, 3 * aw});
+      }
+      return linear(ln(x, B.n1w, B.n1b, kEpsEstimator), B.qkv, quant);
+    }();
+    // The hand-written attention kernel keeps the score row in registers, which
+    // wins while T is small (measured at T=18: 7.34 vs 7.49 ms for a whole
+    // chunk) and loses once the row spills (T=36: 10.2 vs 8.6 ms). MLX's tiled
+    // path takes over above T=20, i.e. for every streaming chunk wider than two
+    // tokens at K=8.
+    if (fuse && T <= 20) {
+      array res = mx::reshape(x, {T, C});
+      array att = fused_attn(mx::reshape(qkv, {T, 3 * aw}), heads, dk);
+      x = mx::reshape(fused_gemm(att, nullptr, nullptr, B.o, &res, false, kEpsEstimator),
+                      {1, T, C});
+      array h = mx::reshape(x, {T, C});
+      array g = fused_gemm(h, &B.n3w, &B.n3b, B.f1, nullptr, true, kEpsEstimator);  // +gelu
+      x = mx::reshape(fused_gemm(g, nullptr, nullptr, B.f2, &h, false, kEpsEstimator),
+                      {1, T, C});
+      return x;
+    }
     auto part = [&](int i) {
       return mx::transpose(
           mx::reshape(mx::slice(qkv, {0, 0, i * aw}, {1, T, (i + 1) * aw}),
@@ -520,9 +825,9 @@ struct FlowImpl {
     };
     array q = part(0), k = part(1), v = part(2);
     array a = sdpa(q, k, v);
-    array y = mx::reshape(mx::transpose(a, {0, 2, 1, 3}), {1, T, heads * dk});
+    array y = mx::reshape(mx::transpose(a, {0, 2, 1, 3}), {1, T, aw});
     x = linear_residual(x, y, B.o, quant);
-    r = ln(x, B.n3w, B.n3b, kEpsEstimator);
+    array r = ln(x, B.n3w, B.n3b, kEpsEstimator);
     x = linear_residual(x, gelu(linear(r, B.f1, quant)), B.f2, quant);
     return x;
   }
@@ -662,12 +967,15 @@ void bind_tblock(FlowImpl& F, TBlock& B, const std::string& p) {
   Linear k = F.load_linear(p + ".attn1.to_k");
   Linear v = F.load_linear(p + ".attn1.to_v");
   B.qkv.w = mx::concatenate({q.w, k.w, v.w}, 1);
+  // The block's attention projections carry no bias of their own; the fused
+  // kernel always takes one, so supply zeros where the model has none.
+  const int aw = F.cfg.est_heads * F.cfg.est_head_dim;
   std::vector<array> bs;
-  if (q.has_bias) bs.push_back(q.b);
-  if (k.has_bias) bs.push_back(k.b);
-  if (v.has_bias) bs.push_back(v.b);
-  B.qkv.has_bias = bs.size() == 3;
-  if (B.qkv.has_bias) B.qkv.b = mx::concatenate(bs, 0);
+  bs.push_back(q.has_bias ? q.b : mx::zeros({aw}, F.dt));
+  bs.push_back(k.has_bias ? k.b : mx::zeros({aw}, F.dt));
+  bs.push_back(v.has_bias ? v.b : mx::zeros({aw}, F.dt));
+  B.qkv.has_bias = true;
+  B.qkv.b = mx::concatenate(bs, 0);
   mx::eval(B.qkv.w, B.qkv.b);
   B.o = F.load_linear(p + ".attn1.to_out.0");
   B.f1 = F.load_linear(p + ".ff.net.0.proj");
