@@ -102,23 +102,35 @@ Op-by-op (probes re-pointed into the frozen graph):
 | 6 Conformer layers (norm_mha, q/k/v/pos, softmax, linear_out, w1, w2) | maxdiff 0.0 at every probe |
 | pre-lookahead conv1/conv2, upsample conv, `up_embed` | maxdiff 0.0 / 3.6e-7 |
 
-End to end, from the same weights:
+End to end, from the same weights. The mel comparison is on the two frames the
+vocoder consumes; the "exact" column is the same structural model evaluated in
+float64 from the same weights, which is the closest thing to a ground truth the
+frozen float32 module has:
 
-| quantity | fp32 weights | fp16 weights | bf16 weights | fp64 torch reference |
+| quantity | fp64 exact | this port fp32 | this port fp16 | this port bf16 |
 |---|---|---|---|---|
-| `mu` maxdiff vs frozen | 2.7e-2 | 8.9e-2 | 9.1e-2 | 4.9e-2 |
-| mel maxdiff vs frozen | 0.34 | 0.35 | 0.42 | 0.46 |
-| mel rms vs frozen (signal rms 5.8) | 0.125 | 0.127 | 0.138 | 0.19 |
-| waveform vs frozen (maxdiff / corr) | 3.8e-3 / 0.9927 | - | - | - |
+| `mu` maxdiff vs frozen | 4.9e-2 | 2.7e-2 | 8.9e-2 | 9.1e-2 |
+| mel maxdiff vs frozen | 0.261 | 0.340 | 0.348 | 0.420 |
+| mel rms vs frozen (signal rms 5.8) | 0.108 | 0.125 | 0.127 | 0.138 |
+| mel SNR vs frozen | 34.7 dB | 33.4 dB | 33.2 dB | 32.5 dB |
+| waveform vs frozen | 0.997 corr | 6.9e-3 / 0.985 | 6.9e-3 / 0.985 | not measured |
 
 The flow is fp32-ill-conditioned, and that is not a property of this port: the
 upsample stage produces activations of magnitude ~4.2e3, so the frozen module's
-own float32 arithmetic is 0.46 away from its float64 evaluation. Every variant
-above sits inside that band, which is why fp16 weights are acceptable (they add
-0.002 of mel rms) and why the residual is noise rather than structure. A
-vocoder-only check isolates the vocoder: given the frozen mel and the frozen
-noise, the C++ HiFT matches the frozen waveform to 6.2e-5 (corr 0.9999985), and
-fp16 weights move it by 5.8e-5 (corr 0.999995).
+own float32 arithmetic is 0.26 away (rms 0.11) from its float64 evaluation on the
+frames that reach the vocoder. This port lands 1.3 dB from that floor (rms 0.125
+vs 0.108), which is why the residual is noise rather than structure, and why fp16
+weights are acceptable (0.002 of mel rms, 0.2 dB of SNR).
+
+Waveform correlation is the noisy measure of the two: the vocoder's harmonic
+source integrates f0 over the whole clip, so two equally valid float32 mels of
+the same chunk land anywhere in corr 0.985-0.997 against the frozen waveform
+(float64 scores 0.997; this port's own dense-float32 torch twin scores 0.996
+against this port's waveform) while the mel stays at ~33 dB.
+
+The vocoder-only check isolates the vocoder from the flow: given the frozen mel
+and the frozen noise, the C++ HiFT matches the frozen waveform to 6.2e-5
+(corr 0.9999985), and fp16 vocoder weights move that by 5.8e-5.
 
 ## Measured latency (M5 Max, MLX 0.32.4, warm, median of 30)
 

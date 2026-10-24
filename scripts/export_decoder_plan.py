@@ -22,6 +22,11 @@ import torch
 
 def trace_frozen(path, tokens, prompt_token, prompt_feat, embedding):
     dec = torch.jit.load(path, map_location='cpu').eval()
+    # Seed before the reference run so the waveform here is the same draw that
+    # scripts/probe_decoder.py captures as oracle_rand.pt; without this the
+    # exported oracle belongs to an unrelated noise draw and the HiFT
+    # verification compares two different signals.
+    torch.manual_seed(0)
     with torch.inference_mode():
         out = dec(tokens, prompt_token, prompt_feat, embedding)
     tr = torch.jit.trace(dec, (tokens, prompt_token, prompt_feat, embedding),
