@@ -10,6 +10,8 @@
 
 #include "flow.h"
 
+#include "fused_conv.h"
+
 #include <mlx/fast.h>
 #include <mlx/mlx.h>
 
@@ -380,10 +382,19 @@ array fused_attn(const array& qkv, int heads, int dk) {
                     mx::default_stream(mx::Device::gpu))[0];
 }
 
-// conv1d with zero padding on the left only (the module's causal padding).
+// Both of these are length-preserving (2*pad == (k-1)*dil or k == 1), so the
+// fused kernel computes them as one dispatch: MLX needs a zero concat, the
+// conv1d and a bias add. With the BitNet activation quantisers on there is
+// nothing to fold, so the generic path stays.
+bool can_fuse_conv(const Conv& c, int pad, mx::Dtype dt) {
+  return dt == mx::float16 && 2 * pad == (c.k - 1) * c.dil;
+}
+
 array conv_causal(const array& x, const Conv& c, bool quant) {
-  array in = act(x, quant);
   int pad = (c.k - 1) * c.dil;
+  if (!quant && can_fuse_conv(c, pad, x.dtype()))
+    return conv_fused(x, c.w, c.b, c.b, c.b, pad, c.dil, nullptr, false);
+  array in = act(x, quant);
   if (pad > 0) {
     array z = mx::zeros({in.shape(0), pad, in.shape(2)}, in.dtype());
     in = mx::concatenate({z, in}, 1);
@@ -393,6 +404,8 @@ array conv_causal(const array& x, const Conv& c, bool quant) {
 
 // plain conv1d (symmetric or no padding), quantised like BitConv1d.
 array conv_plain(const array& x, const Conv& c, int pad, bool quant) {
+  if (!quant && can_fuse_conv(c, pad, x.dtype()))
+    return conv_fused(x, c.w, c.b, c.b, c.b, pad, c.dil, nullptr, false);
   return mx::add(mx::conv1d(act(x, quant), c.w, 1, pad, c.dil, 1), c.b);
 }
 

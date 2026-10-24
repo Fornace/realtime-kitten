@@ -143,12 +143,12 @@ weights for both halves:
 
 | config | flow | HiFT | total | audio | RTF |
 |---|---|---|---|---|---|
-| K=8, 1 token | 7.56 ms | 2.48 ms | 10.15 ms | 40 ms | 0.25 |
-| K=8, 2 tokens | 7.56 ms | 2.84 ms | 10.56 ms | 80 ms | 0.13 |
-| K=4, 1 token | 6.99 ms | 2.41 ms | 9.50 ms | 40 ms | 0.24 |
+| K=8, 1 token | 7.19 ms | 2.35 ms | 9.64 ms | 40 ms | 0.24 |
+| K=8, 2 tokens | 7.33 ms | 2.77 ms | 10.30 ms | 80 ms | 0.13 |
+| K=4, 1 token | 6.65 ms | 2.37 ms | 9.11 ms | 40 ms | 0.23 |
 
-Weight dtype sweep (K=8, 1 token): flow fp32 9.15 / fp16 7.56 ms, HiFT fp32 3.17
-/ fp16 2.48 ms. The hand-written flow kernels run on fp16 only: at fp32 the
+Weight dtype sweep (K=8, 1 token): flow fp32 8.86 / fp16 7.19 ms, HiFT fp32 3.17
+/ fp16 2.35 ms. The hand-written flow kernels run on fp16 only: at fp32 the
 doubled traffic makes them slower than MLX's tiled ops, and bf16 has no kernel,
 so both keep the generic path. `--q8` (all 317 activation quantisers) is off by
 default: 17.2 ms total, and it moves the mel by rms 0.052, inside the model's own
@@ -159,9 +159,9 @@ left context, carried harmonic phase and a 480-sample overlap cross-fade:
 
 | tokens/chunk | chunks | median per chunk | audio per chunk | RTF | first chunk |
 |---|---|---|---|---|---|
-| 4 | 99 | 13.5 ms | 160 ms | 0.084 | 12.5 ms |
-| 8 | 50 | 14.9 ms | 320 ms | 0.047 | 14.3 ms |
-| 16 | 25 | 18.4 ms | 640 ms | 0.029 | 17.8 ms |
+| 4 | 99 | 13.0 ms | 160 ms | 0.081 | 12.7 ms |
+| 8 | 50 | 14.4 ms | 320 ms | 0.045 | 13.9 ms |
+| 16 | 25 | 17.9 ms | 640 ms | 0.028 | 17.5 ms |
 
 Sample accounting is exact (396 tokens -> 380160 samples for every chunk size;
 one frame per chunk is re-synthesised inside the new context and cross-faded
@@ -172,7 +172,7 @@ waveform does not already do.
 
 ## Where the time goes, and the target
 
-Target was < 5-6 ms for the first micro-chunk. Measured 10.2 ms. The reason is
+Target was < 5-6 ms for the first micro-chunk. Measured 9.6 ms. The reason is
 not the arithmetic, and it is measurable directly.
 
 **The cost of one op here is fixed, not proportional.** On this machine, warm,
@@ -207,9 +207,10 @@ two to seven MLX dispatches each. Measured, fp16, warm:
 | vocoder, 2 mel frames | 4.68 ms | 2.38 ms |
 | vocoder, 20 mel frames | 6.27 ms | 5.98 ms |
 | vocoder, 36 mel frames | 8.10 ms | 8.11 ms |
+| estimator conv (causal, +bias) | 2 dispatches | 1 |
 
-First chunk 13.02 -> 10.15 ms (flow 8.33 -> 7.56, HiFT 4.62 -> 2.48), mel
-unchanged at 33.1 dB. The kernels are verified value-for-value against the ops
+First chunk 13.02 -> 9.64 ms (flow 8.33 -> 7.19, HiFT 4.62 -> 2.35), mel
+unchanged: 33.2 dB, maxdiff 0.348. The kernels are verified value-for-value against the ops
 they replace: projections and attention to 0.002 on outputs of magnitude 3 (one
 fp16 ulp), the convolution to 1e-3 on magnitude 9, and the whole fused resblock
 against the original formulation at corr 0.9999948.
@@ -239,13 +240,13 @@ without a bias silently became `const constant float&`); and
 `fast::layer_norm` returns garbage if the input is fp16 and the weight/bias are
 fp32, which is easy to produce accidentally because `array * 0.5f` promotes.
 
-**Reaching 5-6 ms** needs the flow at ~2 ms. What is left there: the estimator's
-15 resnets (~2.2 ms, three convs each plus normalise and Mish), the attention
-(~20 us per block, 1.1 ms), and the encoder (~0.5 ms). The resnets are the
-obvious next target and `conv_fused` already gives the shape of the fix: their
-`conv_causal` is a left-only-padded convolution, which the same kernel computes
-with `pad = (k-1)*dil`, so a `conv + bias + normalise + mish` variant would take
-each resnet from 15 dispatches to 3.
+**Reaching 5-6 ms** needs the flow at ~3.5 ms. What is left there, in measured
+order: the attention kernel at ~20 us per block (1.1 ms, and it is occupancy
+bound: 18 of 128 lanes active per head), the estimator's 15 resnets (~1.8 ms,
+now 3 dispatches per conv), and the ~28 dispatches per block the projections
+could not absorb (~1.5 ms). The attention wants a warp per (head, row) with the
+head dimension split across lanes and a warp reduction, which is the one place
+where the current "one thread per output" rule stops applying.
 
 ## Status
 
