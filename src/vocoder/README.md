@@ -83,6 +83,11 @@ Optimisations that the API relies on:
   cost +84% latency and move the mel by rms 0.052, which is *inside* the module's
   own fp32 noise band (rms 0.12, see below), so they are off by default.
 
+Two environment variables are wired into the flow for diagnosis: `FLOW_DUMP=<prefix>`
+writes the conditioning `mu` and the chunk mel as raw float32, and
+`FLOW_PROFILE=1` prints a per-section profile (it forces one sync per section, so
+it inflates absolute numbers; the split is what it is for).
+
 ## Verification against the frozen decoder
 
 Reference: `cpp/student_w4/decoder.pt`, voice `Alfred`, K=8 prompt tokens, one
