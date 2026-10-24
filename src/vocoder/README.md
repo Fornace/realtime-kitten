@@ -72,8 +72,11 @@ Optimisations that the API relies on:
   projection (`spks`, 80 values) once per voice, not per chunk.
 * Only the last K prompt tokens and their 2K mel frames enter the flow
   (`--K`, default 8), which is what bounds a streaming chunk. K=4 vs K=8
-  measured at 9.2 vs 9.5 ms, because the flow's cost is per-layer dispatch, not
+  measured at 8.22 vs 8.33 ms: the flow's cost is per-op dispatch, not
   per-token arithmetic.
+* q|k|v is one wide projection and every projection carries its bias in the same
+  `addmm`; the activation chains are `mx::compile`d. See "Where the time goes"
+  for the measurements that justify each of these.
 * The time embedding is a constant of the single-step sampler (t=0, r=1), so it
   is computed once at load together with the Mish->linear projection the resnets
   add at every position.
@@ -134,28 +137,29 @@ and the frozen noise, the C++ HiFT matches the frozen waveform to 6.2e-5
 
 ## Measured latency (M5 Max, MLX 0.32.4, warm, median of 30)
 
-`build/s3_decode ... --tokens 5093 --reps 30`, one call = one chunk:
+`build/s3_decode ... --tokens 5093 --reps 30`, one call = one chunk, fp16
+weights for both halves:
 
 | config | flow | HiFT | total | audio | RTF |
 |---|---|---|---|---|---|
-| fp16 weights, K=8, 1 token | 9.12 ms | 4.56 ms | 13.77 ms | 40 ms | 0.34 |
-| fp16 weights, K=8, 2 tokens | 9.15 ms | 4.90 ms | 14.23 ms | 80 ms | 0.18 |
-| fp16 weights, K=4, 1 token | 9.17 ms | 4.90 ms | 14.66 ms | 40 ms | 0.37 |
-| fp16 weights, K=4, 2 tokens | 8.89 ms | 4.90 ms | 14.00 ms | 80 ms | 0.18 |
+| K=8, 1 token | 8.33 ms | 4.59 ms | 13.02 ms | 40 ms | 0.33 |
+| K=8, 2 tokens | 8.32 ms | 4.87 ms | 13.38 ms | 80 ms | 0.17 |
+| K=4, 1 token | 8.22 ms | 4.61 ms | 12.94 ms | 40 ms | 0.32 |
+| K=4, 2 tokens | 8.48 ms | 5.17 ms | 14.05 ms | 80 ms | 0.18 |
 
-Flow alone (K=8, 1 token): fp32 9.80 ms, fp16 9.06 ms, bf16 9.52 ms, `--q8`
-16.7 ms. Vocoder alone (2 mel frames): fp32 5.16 ms, fp16 4.59 ms, bf16 4.92 ms;
-the earlier fp32 frame sweep (1 frame 4.95 ms to 48 frames 11.6 ms, RTF 0.012)
-still holds, marginal ~0.14 ms per mel frame.
+Weight dtype sweep (K=8, 1 token): flow fp32 8.90 / fp16 8.33 / bf16 8.34 ms;
+HiFT fp32 5.11 / fp16 4.59 ms. `--q8` (all 317 activation quantisers) is off by
+default: it costs +84% and moves the mel by rms 0.052, inside the model's own
+noise band.
 
 Streaming the voice's 396-token reference utterance (15.8 s of audio), with mel
 left context, carried harmonic phase and a 480-sample overlap cross-fade:
 
 | tokens/chunk | chunks | median per chunk | audio per chunk | RTF | first chunk |
 |---|---|---|---|---|---|
-| 4 | 99 | 15.2 ms | 160 ms | 0.095 | 14.8 ms |
-| 8 | 50 | 16.7 ms | 320 ms | 0.052 | 15.8 ms |
-| 16 | 25 | 19.7 ms | 640 ms | 0.031 | 19.1 ms |
+| 4 | 99 | 14.5 ms | 160 ms | 0.090 | 14.2 ms |
+| 8 | 50 | 15.5 ms | 320 ms | 0.049 | 14.8 ms |
+| 16 | 25 | 18.6 ms | 640 ms | 0.029 | 18.9 ms |
 
 Sample accounting is exact (396 tokens -> 380160 samples for every chunk size;
 one frame per chunk is re-synthesised inside the new context and cross-faded
@@ -165,33 +169,61 @@ step at a chunk boundary is 0.054-0.086, below the signal's own 99.9th percentil
 
 ## Where the time goes, and the target
 
-Target was < 5-6 ms for the first micro-chunk. Measured 13.8-14.7 ms. The split
-and the reason:
+Target was < 5-6 ms for the first micro-chunk. Measured 13.0 ms. The reason is
+not the arithmetic, and it is measurable directly.
 
-* Flow 9.1-9.6 ms, HiFT 4.6-5.5 ms.
-* Inside the flow, the estimator is ~9.4 ms and the 10-layer Conformer encoder's
-  marginal cost is **0.13 ms** (measured by running the encoder twice: the second
-  pass adds 0.13 ms). The 12 mid stages are 6.2 ms of it.
-* The estimator is 56 sequential transformer blocks plus 14 resnets. Each block
-  is ~125 us and consists of ~13 dispatched kernels, so the cost is
-  kernel-launch latency, not arithmetic: the whole flow is 1.0 GFLOP and 114 MB
-  of fp16 weights, i.e. ~0.4 ms of bandwidth at the measured 318 GB/s copy rate.
-* Measured kernel costs on this machine: a dependent `[18,176]x[176,352]` matmul
-  is 10 us, `layer_norm` 4.6 us, elementwise op ~2 us, `conv1d` k=3 21 us. The
-  same op sequence at *encoder* shapes costs the same per kernel
-  (`[9,368]x[368,368]` matmul 12 us), which is the whole story: the encoder is
-  cheap because it is 10 dependent layers, the estimator is expensive because it
-  is 56 x 13.
-* MLX's `mx::compile` fusion was measured at 10% on a 56-block chain (5.04 ->
-  4.56 ms), and the fused `scaled_dot_product_attention` fast path rejects this
-  model's head dims (44 and 46; it wants 64/72/80/96/128/192/256).
+**The cost of one op here is fixed, not proportional.** On this machine, warm,
+inside a single command buffer:
 
-Reaching 5-6 ms needs the estimator's dispatch count cut by ~4x, which means
-custom Metal kernels that fuse `layer_norm + GEMM + activation` and
-`scores + softmax + AV + out-projection` per block (5 dispatches instead of ~13),
-or one persistent kernel per stage. That is not implemented here; the measured
-numbers above are what this structural port delivers. What it does deliver is
-streaming decode at 10-33x real time with 14-16 ms to first audio.
+| op | cost |
+|---|---|
+| any trivial kernel (custom `metal_kernel`, or `mx::multiply`) | 2.4 us |
+| `matmul [18,176]x[176,352]` fp32 / fp16 / bf16 | 11.4 / 10.4 / 10.3 us |
+| `matmul [18,176]x[176,1056]` fp16 **+ a column slice** | 12.1 us |
+| `fast::layer_norm [18,176]` | 6.4 us |
+| `softmax [1,4,18,18]` | 2.6 us |
+| `conv1d [240,64] k=3`, `k=7 dil=3`, `k=1` | 15.2 / 24.4 / 8.1 us |
+| `conv1d [1920,128] k=3` | 34.3 us |
+| `fast::layer_norm [240,64]` (vocoder) | 11.7 us |
+
+A matmul three times as wide costs 17% more, and a [18,176]x[176,352] matmul is
+42x off its own arithmetic floor (2.2 MMAC = 0.24 us of ALU). At M=18 the GEMMs
+occupy 1/3 of one direction of the tile grid; the cost is dispatch plus a
+fixed-shape kernel with almost no work to amortise it. So the flow's ~280
+matmul dispatches are ~4 ms, its 112 layer_norms ~0.7 ms, and the HiFT's 190
+conv1d dispatches ~4.5 ms, whatever the width.
+
+That is what the current implementation is built to minimise. Applied, measured,
+mel unchanged at 33.2 dB:
+
+* bias folded into `addmm` as a stride-0 broadcast (projection + bias = 1 op
+  instead of 2);
+* q|k|v as **one** `[T,176]x[176,1056]` projection plus three column slices,
+  because the wide matmul costs 1.2 us more than the narrow one while replacing
+  two of the three;
+* `gelu` (5 ops -> 1), `silu` and `mish` (3 -> 1) and `leaky` (3 -> 1) as
+  `mx::compile`d kernels: 17 -> 3 us each.
+
+Flow 9.12 -> 8.33 ms, total 13.77 -> 13.02 ms. Measured and rejected: fuse the
+whole block with `mx::compile` (110 vs 99 us/block, worse), MLX's fused attention
+(rejects head dims 44/46), `MLX_SDPA_PAD_HEAD_DIM`, `MLX_CONV_WINOGRAD`,
+`MLX_METAL_FAST_SYNCH`, `MLX_MAX_OPS_PER_BUFFER` (all within noise or worse).
+
+**Reaching 5-6 ms** means cutting the flow to ~1.5-2 ms and the HiFT to ~2 ms,
+which needs the fixed per-op cost attacked at its root:
+
+* one fused Metal kernel per transformer block (normalise + q|k|v + scores +
+  softmax + AV + out-projection + residual, then normalise + FFN + residual)
+  with split-K so all SMs participate at M=18. That removes 12 of 13 dispatches
+  per block and, more importantly, does not pay a fixed 10 us for 0.24 us of ALU;
+* one fused kernel per HiFT resblock pair (dilated conv + bias + normalise +
+  activation, three convolutions per launch) and for the upsample stack.
+
+Both are hand-written Metal with their own numerics to verify against the probe
+suite in this directory, which is exactly what makes them checkable. They are not
+implemented here: what this directory delivers is the structural port, verified
+to 33 dB of the frozen module, streaming at 11-34x real time with 14 ms to first
+audio.
 
 ## Status
 

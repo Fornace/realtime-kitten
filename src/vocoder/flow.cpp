@@ -80,9 +80,14 @@ array q8(const array& x) {
 
 inline array act(const array& x, bool quant) { return quant ? q8(x) : x; }
 
+// x @ W + bias: the bias rides along in addmm as a stride-0 broadcast operand,
+// so the projection and its bias are one dispatch instead of two.
 inline array linear(const array& x, const Linear& L, bool quant) {
-  array y = mx::matmul(act(x, quant), L.w);
-  return L.has_bias ? mx::add(y, L.b) : y;
+  array a = act(x, quant);
+  if (!L.has_bias) return mx::matmul(a, L.w);
+  mx::Shape cs = a.shape();
+  cs.back() = L.b.shape(0);
+  return mx::addmm(mx::broadcast_to(L.b, cs), a, L.w);
 }
 
 // x + linear(y): addmm keeps the residual and the projection in one kernel.
@@ -112,17 +117,42 @@ array conv_plain(const array& x, const Conv& c, int pad, bool quant) {
   return mx::add(mx::conv1d(act(x, quant), c.w, 1, pad, c.dil, 1), c.b);
 }
 
-inline array gelu(const array& x) {  // exact erf GELU, as torch's default
+// Elementwise chains cost one dispatch each unless they are compiled, and at
+// these tensor sizes the dispatch dominates: gelu is 5 ops (17 us) as a chain
+// and 3 us compiled, silu 3 -> 1, mish 3 -> 1.
+template <typename F>
+std::function<std::vector<array>(const std::vector<array>&)> compiled(F f) {
+  return mx::compile([f](const std::vector<array>& in) {
+    return std::vector<array>{f(in[0])};
+  });
+}
+
+inline array gelu_chain(const array& x) {  // exact erf GELU, as torch's default
   return mx::multiply(
       mx::multiply(x, array(0.5f, x.dtype())),
       mx::add(array(1.0f, x.dtype()),
               mx::erf(mx::multiply(x, array(0.70710678118654752f, x.dtype())))));
 }
 
-inline array silu(const array& x) { return mx::multiply(x, mx::sigmoid(x)); }
+inline array silu_chain(const array& x) { return mx::multiply(x, mx::sigmoid(x)); }
 
-inline array mish(const array& x) {  // x * tanh(softplus(x))
+inline array mish_chain(const array& x) {  // x * tanh(softplus(x))
   return mx::multiply(x, mx::tanh(mx::logaddexp(x, array(0.0f, x.dtype()))));
+}
+
+inline array gelu(const array& x) {
+  static auto fn = compiled(gelu_chain);
+  return fn({x})[0];
+}
+
+inline array silu(const array& x) {
+  static auto fn = compiled(silu_chain);
+  return fn({x})[0];
+}
+
+inline array mish(const array& x) {
+  static auto fn = compiled(mish_chain);
+  return fn({x})[0];
 }
 
 // softmax(Q K^T * scale [+ bias]) V over [1, heads, T, d]. MLX's fused attention
@@ -138,9 +168,12 @@ inline array sdpa(const array& q, const array& k, const array& v,
 }
 
 inline array leaky(const array& x, float slope) {
-  array pos = mx::maximum(x, array(0.0f, x.dtype()));
-  array neg = mx::minimum(x, array(0.0f, x.dtype()));
-  return mx::add(pos, mx::multiply(neg, array(slope, x.dtype())));
+  static auto fn = compiled([slope](const array& a) {
+    return mx::add(mx::maximum(a, array(0.0f, a.dtype())),
+                   mx::multiply(mx::minimum(a, array(0.0f, a.dtype())),
+                                array(slope, a.dtype())));
+  });
+  return fn({x})[0];
 }
 
 // ESPnet relative-position table, [2*size-1, dim], offset 0. Rows are the
@@ -238,7 +271,7 @@ struct EncLayer {
 };
 
 struct TBlock {
-  Linear q, k, v, o, f1, f2;
+  Linear qkv, o, f1, f2;  // q|k|v is one wide projection (see bind_tblock)
   array n1w = zero(), n1b = zero(), n3w = zero(), n3b = zero();
 };
 
@@ -477,12 +510,15 @@ struct FlowImpl {
   array tblock(array x, const TBlock& B, int heads, int dk) {
     const int T = x.shape(1), C = x.shape(2);
     array r = ln(x, B.n1w, B.n1b, kEpsEstimator);
-    array q = mx::transpose(mx::reshape(linear(r, B.q, quant), {1, T, heads, dk}),
-                            {0, 2, 1, 3});
-    array k = mx::transpose(mx::reshape(linear(r, B.k, quant), {1, T, heads, dk}),
-                            {0, 2, 1, 3});
-    array v = mx::transpose(mx::reshape(linear(r, B.v, quant), {1, T, heads, dk}),
-                            {0, 2, 1, 3});
+    const int aw = heads * dk;            // attention width, not the model width
+    array qkv = linear(r, B.qkv, quant);  // [1, T, 3 * aw]
+    auto part = [&](int i) {
+      return mx::transpose(
+          mx::reshape(mx::slice(qkv, {0, 0, i * aw}, {1, T, (i + 1) * aw}),
+                      {1, T, heads, dk}),
+          {0, 2, 1, 3});
+    };
+    array q = part(0), k = part(1), v = part(2);
     array a = sdpa(q, k, v);
     array y = mx::reshape(mx::transpose(a, {0, 2, 1, 3}), {1, T, heads * dk});
     x = linear_residual(x, y, B.o, quant);
@@ -615,13 +651,24 @@ void bind_enc_layer(FlowImpl& F, EncLayer& L, const std::string& p) {
 }
 
 void bind_tblock(FlowImpl& F, TBlock& B, const std::string& p) {
-  B.q = F.load_linear(p + ".attn1.to_q");
+  // One wide projection for q|k|v. A [T,ch]x[ch,3ch] matmul costs almost the
+  // same as three [T,ch]x[ch,ch] ones here (the dispatch dominates at T=18),
+  // so this replaces three dispatches with one plus three column slices.
+  Linear q = F.load_linear(p + ".attn1.to_q");
   const float attn_scale = float(1.0 / std::sqrt(double(F.cfg.est_head_dim)));
-  B.q.w = mx::contiguous(mx::multiply(B.q.w, array(attn_scale, F.dt)));
-  if (B.q.has_bias) B.q.b = mx::contiguous(mx::multiply(B.q.b, array(attn_scale, F.dt)));
-  mx::eval(B.q.w, B.q.b);
-  B.k = F.load_linear(p + ".attn1.to_k");
-  B.v = F.load_linear(p + ".attn1.to_v");
+  q.w = mx::contiguous(mx::multiply(q.w, array(attn_scale, F.dt)));
+  if (q.has_bias) q.b = mx::contiguous(mx::multiply(q.b, array(attn_scale, F.dt)));
+  mx::eval(q.w, q.b);
+  Linear k = F.load_linear(p + ".attn1.to_k");
+  Linear v = F.load_linear(p + ".attn1.to_v");
+  B.qkv.w = mx::concatenate({q.w, k.w, v.w}, 1);
+  std::vector<array> bs;
+  if (q.has_bias) bs.push_back(q.b);
+  if (k.has_bias) bs.push_back(k.b);
+  if (v.has_bias) bs.push_back(v.b);
+  B.qkv.has_bias = bs.size() == 3;
+  if (B.qkv.has_bias) B.qkv.b = mx::concatenate(bs, 0);
+  mx::eval(B.qkv.w, B.qkv.b);
   B.o = F.load_linear(p + ".attn1.to_out.0");
   B.f1 = F.load_linear(p + ".ff.net.0.proj");
   B.f2 = F.load_linear(p + ".ff.net.2");
