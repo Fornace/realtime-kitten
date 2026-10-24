@@ -170,12 +170,11 @@ extern "C" bool rtk_prefill_text_Async(rtk_engine_t* eng, const char* text_utf8,
   }
   try {
     std::string txt(text_utf8);
-    bool expr = expressive || has_expression_markup(txt);
     kitten::DecodeSettings ds = eng->lm.settings();
-    ds.temperature = expr ? 0.9f : 0.8f;
-    ds.top_p = expr ? 0.9f : 0.8f;
+    ds.temperature = 0.9f;
+    ds.top_p = 0.9f;
     eng->lm.set_settings(ds);
-    eng->lm.prefill_text(txt, expr ? eng->emo_tokens : std::vector<int32_t>{});
+    eng->lm.prefill_text(txt, eng->emo_tokens);
     eng->prefilled_ready = true;
     eng->prefilled_text = txt;
     return true;
@@ -199,16 +198,35 @@ extern "C" bool rtk_synthesize_stream(rtk_engine_t* eng, const char* text_utf8,
     std::string txt(text_utf8);
     const double t_start = now_ms();
 
+    // Strip only [bracket] emotion labels so they are never read as English words in Italian,
+    // while keeping <laugh>, <giggle>, <sigh>, <gasp>, (((emphasis))) and ALWAYS enabling
+    // Kitten-TTS 2's {emo: 1} expressive mode (temperature=0.9, top_p=0.9)!
+    {
+      std::string cleaned;
+      cleaned.reserve(txt.size());
+      for (size_t i = 0; i < txt.size();) {
+        if (txt[i] == '[') {
+          size_t close = txt.find(']', i + 1);
+          if (close != std::string::npos && close - i <= 24) {
+            i = close + 1;
+            while (i < txt.size() && txt[i] == ' ') i++;
+            continue;
+          }
+        }
+        cleaned.push_back(txt[i++]);
+      }
+      if (!cleaned.empty()) txt = cleaned;
+    }
+
     if (!(eng->prefilled_ready && eng->prefilled_text == txt)) {
-      bool expr = has_expression_markup(txt);
       kitten::DecodeSettings ds = eng->lm.settings();
-      ds.temperature = expr ? 0.9f : 0.8f;
-      ds.top_p = expr ? 0.9f : 0.8f;
+      ds.temperature = 0.9f;
+      ds.top_p = 0.9f;
       eng->lm.set_settings(ds);
-      eng->lm.prefill_text(txt, expr ? eng->emo_tokens : std::vector<int32_t>{});
+      eng->lm.prefill_text(txt, eng->emo_tokens);
       m.text_prefill_ms = eng->lm.timings().text_prefill_ms;
     } else {
-      m.text_prefill_ms = 0.0;  // prefilled during upstream LLM streaming!
+      m.text_prefill_ms = 0.0;
     }
     eng->prefilled_ready = false;
 
@@ -220,51 +238,6 @@ extern "C" bool rtk_synthesize_stream(rtk_engine_t* eng, const char* text_utf8,
     int generated = 0;
     int32_t chunk_idx = 0;
     bool ended = false;
-
-    // Strip any raw bracket/angle tags for non-English voices or convert <laugh>/<giggle>
-    // so the Speech LM never reads English tag words out loud!
-    {
-      std::string cleaned;
-      cleaned.reserve(txt.size());
-      for (size_t i = 0; i < txt.size();) {
-        if (txt.compare(i, 3, "(((") == 0 || txt.compare(i, 3, ")))") == 0) {
-          i += 3;
-          continue;
-        }
-        if (txt[i] == '[') {
-          size_t close = txt.find(']', i + 1);
-          if (close != std::string::npos && close - i <= 24) {
-            i = close + 1;
-            while (i < txt.size() && txt[i] == ' ') i++;
-            continue;
-          }
-        }
-        if (txt[i] == '<') {
-          size_t close = txt.find('>', i + 1);
-          if (close != std::string::npos && close - i <= 16) {
-            std::string tag = txt.substr(i + 1, close - i - 1);
-            for (char& c : tag) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-            if (tag == "laugh" || tag == "giggle") {
-              cleaned += "Ahahah! ";
-            } else if (tag == "sigh") {
-              cleaned += "Eh... ";
-            }
-            i = close + 1;
-            while (i < txt.size() && txt[i] == ' ') i++;
-            continue;
-          }
-        }
-        cleaned.push_back(txt[i++]);
-      }
-      if (!cleaned.empty() && cleaned != txt) {
-        txt = cleaned;
-        kitten::DecodeSettings ds = eng->lm.settings();
-        ds.temperature = 0.8f;
-        ds.top_p = 0.8f;
-        eng->lm.set_settings(ds);
-        eng->lm.prefill_text(txt, {});
-      }
-    }
 
     // 1. First chunk for audio onset
     const double t_lm0 = now_ms();
