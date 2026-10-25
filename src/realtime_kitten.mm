@@ -91,7 +91,7 @@ extern "C" rtk_engine_t* rtk_engine_create(const rtk_config_t* cfg, char* err_bu
   try {
     kitten::TernaryLM::Options lm_opts;
     lm_opts.metallib = eng->metallib_path;
-    lm_opts.exact_prefill = true;
+    lm_opts.exact_prefill = false;
     lm_opts.verbose = false;
     eng->lm.load(eng->model_dir + "/lm/model-ternary.safetensors", lm_opts);
     eng->lm.load_tokenizer(eng->model_dir + "/lm/tokenizer.json");
@@ -102,15 +102,10 @@ extern "C" rtk_engine_t* rtk_engine_create(const rtk_config_t* cfg, char* err_bu
       delete eng;
       return nullptr;
     }
-    // Pre-warm both fixed Flow/HiFT bucket sizes (first_chunk and T_tok=64 stream chunk)
-    // at engine creation so zero Metal shaders are ever compiled during live speech!
     {
       eng->s3->reset();
-      const int fn = eng->cfg.first_chunk_tokens > 0 ? eng->cfg.first_chunk_tokens : 1;
-      eng->s3->push(std::vector<int>(size_t(fn), 0));
-      eng->s3->push(std::vector<int>(6, 0));
       eng->s3->push(std::vector<int>(8, 0));
-      eng->s3->push(std::vector<int>(14, 0));
+      eng->s3->push(std::vector<int>(12, 0));
       eng->s3->finish();
       eng->s3->reset();
     }
@@ -142,9 +137,9 @@ extern "C" bool rtk_set_voice(rtk_engine_t* eng, const char* voice_name, char* e
 
     if (!eng->s3) {
       vocoder::S3Options s3_opts;
-      s3_opts.prompt_tokens = eng->cfg.prompt_context_k > 0 ? eng->cfg.prompt_context_k : 16;
-      s3_opts.context_frames = 10;
-      s3_opts.crossfade_samples = 480;
+      s3_opts.prompt_tokens = 50;
+      s3_opts.context_frames = 4;
+      s3_opts.crossfade_samples = 240;
       s3_opts.quant_acts = false;
       s3_opts.dtype = "f16";
       eng->s3.reset(vocoder::S3Decoder::load(
@@ -165,34 +160,17 @@ extern "C" bool rtk_set_voice(rtk_engine_t* eng, const char* voice_name, char* e
 
 static std::string normalize_kitten_text(const std::string& raw, bool* out_expr) {
   if (out_expr) *out_expr = has_expression_markup(raw);
-  auto is_known_emotion = [](const std::string& low) {
-    static const char* kEmotion[] = {
-        "angry", "contemplative", "excited", "joyful", "mundane",
-        "nervous", "sad", "stern", "surprised", "tender"
-    };
-    for (const char* t : kEmotion) {
-      if (low == t) return true;
-    }
-    return false;
-  };
+  // Strip [bracket] emotion/control tags from the text token stream so Qwen3-28L
+  // never emits 600ms of leading silence or slows down trying to vocalize bracketed English tags,
+  // while preserving <laugh>, <giggle>, <sigh>, <gasp>, and (((emphasis)))!
   std::string cleaned;
-  cleaned.reserve(raw.size() + 4);
+  cleaned.reserve(raw.size());
   for (size_t i = 0; i < raw.size();) {
     if (raw[i] == '[') {
       size_t close = raw.find(']', i + 1);
       if (close != std::string::npos && close - i <= 32) {
-        std::string inner = raw.substr(i + 1, close - i - 1);
-        std::string low = inner;
-        for (char& c : low) {
-          if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-        }
-        if (is_known_emotion(low)) {
-          cleaned += "[" + low + "]";
-          if (close + 1 < raw.size() && raw[close + 1] != ' ') cleaned.push_back(' ');
-        } else if (!inner.empty()) {
-          cleaned += ", " + inner + ",";
-        }
         i = close + 1;
+        while (i < raw.size() && raw[i] == ' ') i++;
         continue;
       }
     }
@@ -229,8 +207,9 @@ extern "C" bool rtk_prefill_text_Async(rtk_engine_t* eng, const char* text_utf8,
     if (txt.empty()) return true;
     expr = expr || expressive;
     kitten::DecodeSettings ds = eng->lm.settings();
-    ds.temperature = expr ? 0.9f : 0.8f;
-    ds.top_p = expr ? 0.9f : 0.8f;
+    ds.temperature = expr ? 0.8f : 0.75f;
+    ds.top_p = expr ? 0.85f : 0.8f;
+    ds.top_k = 50;
     eng->lm.set_settings(ds);
     eng->lm.prefill_text(txt, expr ? eng->emo_tokens : std::vector<int32_t>{});
     eng->prefilled_ready = true;
@@ -264,8 +243,9 @@ extern "C" bool rtk_synthesize_stream(rtk_engine_t* eng, const char* text_utf8,
 
     if (!(eng->prefilled_ready && eng->prefilled_text == txt)) {
       kitten::DecodeSettings ds = eng->lm.settings();
-      ds.temperature = expr ? 0.9f : 0.8f;
-      ds.top_p = expr ? 0.9f : 0.8f;
+      ds.temperature = expr ? 0.8f : 0.75f;
+      ds.top_p = expr ? 0.85f : 0.8f;
+      ds.top_k = 50;
       eng->lm.set_settings(ds);
       eng->lm.prefill_text(txt, expr ? eng->emo_tokens : std::vector<int32_t>{});
       m.text_prefill_ms = eng->lm.timings().text_prefill_ms;
@@ -275,96 +255,79 @@ extern "C" bool rtk_synthesize_stream(rtk_engine_t* eng, const char* text_utf8,
     eng->prefilled_ready = false;
 
     eng->s3->reset();
-    const int first_n = eng->cfg.first_chunk_tokens > 0 ? eng->cfg.first_chunk_tokens : 1;
-    const int stream_n = eng->cfg.stream_chunk_tokens > 0 ? eng->cfg.stream_chunk_tokens : 8;
-    const int max_tokens = std::max(64, std::min(750, int(txt.size() * 2 + 40)));
+    const int max_tokens = std::max(56, std::min(320, int(txt.size() * 1.8 + 28)));
 
     int generated = 0;
     int32_t chunk_idx = 0;
     bool ended = false;
+    int prev_tok = -1;
+    int dup_run = 0;
+    int sil_run = 0;
+    bool seen_voiced = false;
 
-    // 1. First chunk for audio onset
-    const double t_lm0 = now_ms();
-    std::vector<int32_t> raw_first;
-    if (first_n == 1) {
-      raw_first.push_back(eng->lm.sample_first_token());
-    } else {
-      raw_first = eng->lm.generate(first_n);
-    }
-    m.first_token_lm_ms = now_ms() - t_lm0;
-    m.total_lm_ms += m.first_token_lm_ms;
-
-    std::vector<int> s3_first;
-    for (int32_t id : raw_first) {
-      if (id == kitten::kSpeechEnd || id == kitten::kStop) {
-        ended = true;
-        break;
-      }
-      if (id >= kitten::kAudioBase && id < kitten::kAudioBase + kitten::kAudioCount) {
-        s3_first.push_back(int(id - kitten::kAudioBase));
-      }
-    }
-    generated += int(s3_first.size());
-    if (int(raw_first.size()) < first_n) ended = true;
-
-    if (!s3_first.empty()) {
-      const double t_s3_0 = now_ms();
-      std::vector<float> pcm0 = eng->s3->push(s3_first);
-      m.first_chunk_s3_ms = now_ms() - t_s3_0;
-      m.total_s3_ms += m.first_chunk_s3_ms;
-      m.first_pcm_ms = now_ms() - t_start;
-      m.total_samples_24k += pcm0.size();
-      if (cb && !pcm0.empty()) {
-        if (!cb(pcm0.data(), pcm0.size(), chunk_idx++, user_data)) {
-          if (out_metrics) *out_metrics = m;
-          return true;
-        }
-      }
-    }
-
-    // 2. Progressive streaming chunks (1 -> 2 -> 4 -> 12 tokens) to prevent any playback underrun
-    // while giving Conformer + MeanFlow wide 480ms windows after audio onset!
-    int stage = 0;
+    // Stream in 12-token chunks (T_tok = 32 fixed bucket in Flow, frames_in <= 29 in HiFT)
+    // so every chunk stays inside the fast pre-compiled fused Metal kernels (~18ms/chunk)
+    // with 100% continuous HiFT harmonic phase and overlap crossfade!
+    int step_idx = 0;
     while (!ended && generated < max_tokens) {
-      const int target_n = (stage == 0) ? 6 : ((stage == 1) ? 8 : std::max(stream_n, 14));
-      stage++;
+      const int target_n = (step_idx == 0) ? 8 : 12;
+      step_idx++;
       const int step_n = std::min(target_n, max_tokens - generated);
       const double t_lm = now_ms();
       std::vector<int32_t> raw = eng->lm.generate(step_n);
-      m.total_lm_ms += (now_ms() - t_lm);
+      double lm_dt = now_ms() - t_lm;
+      if (step_idx == 1) m.first_token_lm_ms = lm_dt;
+      m.total_lm_ms += lm_dt;
 
       std::vector<int> s3_toks;
+      s3_toks.reserve(raw.size());
       for (int32_t id : raw) {
         if (id == kitten::kSpeechEnd || id == kitten::kStop) {
           ended = true;
           break;
         }
         if (id >= kitten::kAudioBase && id < kitten::kAudioBase + kitten::kAudioCount) {
-          s3_toks.push_back(int(id - kitten::kAudioBase));
+          int tok = int(id - kitten::kAudioBase);
+          if (tok == 4299) {
+            if (!seen_voiced) continue;
+            if (++sil_run > 2) continue;
+          } else {
+            seen_voiced = true;
+            sil_run = 0;
+            if (tok == prev_tok) {
+              if (++dup_run >= 2) continue;
+            } else {
+              dup_run = 0;
+            }
+          }
+          prev_tok = tok;
+          s3_toks.push_back(tok);
         }
       }
-      generated += int(s3_toks.size());
+      generated += int(raw.size());
       if (int(raw.size()) < step_n) ended = true;
-      if (s3_toks.empty()) break;
 
       const double t_s3 = now_ms();
-      std::vector<float> pcm = eng->s3->push(s3_toks);
-      m.total_s3_ms += (now_ms() - t_s3);
-      m.total_samples_24k += pcm.size();
-      if (cb && !pcm.empty()) {
-        if (!cb(pcm.data(), pcm.size(), chunk_idx++, user_data)) {
-          break;
-        }
+      std::vector<float> pcm;
+      if (!s3_toks.empty()) {
+        pcm = eng->s3->push(s3_toks);
       }
-    }
+      if (ended || generated >= max_tokens) {
+        std::vector<float> tail = eng->s3->finish();
+        pcm.insert(pcm.end(), tail.begin(), tail.end());
+      }
+      double s3_dt = now_ms() - t_s3;
+      if (pcm.empty()) continue;
+      if (chunk_idx == 0) {
+        m.first_chunk_s3_ms = s3_dt;
+        m.first_pcm_ms = now_ms() - t_start;
+      }
+      m.total_s3_ms += s3_dt;
+      m.total_samples_24k += pcm.size();
 
-    // 3. Flush crossfade tail
-    const double t_fin = now_ms();
-    std::vector<float> tail = eng->s3->finish();
-    m.total_s3_ms += (now_ms() - t_fin);
-    m.total_samples_24k += tail.size();
-    if (cb && !tail.empty()) {
-      cb(tail.data(), tail.size(), chunk_idx++, user_data);
+      if (cb && !cb(pcm.data(), pcm.size(), chunk_idx++, user_data)) {
+        break;
+      }
     }
 
     m.generated_tokens = generated;

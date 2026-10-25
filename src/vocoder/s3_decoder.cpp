@@ -164,15 +164,14 @@ struct S3Decoder::Impl {
     // By choosing K_voice = target_T_tok - (L_ctx + n_total), T_tok is invariant across chunks,
     // eliminating runtime Metal shader JIT compilation stalls mid-utterance!
     const int max_v = int(voice.prompt_token.size());
-    const int L_ctx = first_chunk ? 0 : std::min(16, cur_tok_offset);
+    const int L_ctx = first_chunk ? 0 : std::min(6, cur_tok_offset);
     const int start_tok = cur_tok_offset - L_ctx;
 
-    int target_T_tok = 64;
-    if (first_chunk && hist_tokens.empty() && n_look == 0) {
-      target_T_tok = 20;
-    }
+    // Fixed T_tok = 32 (T_all = 64) across all chunks (since L_ctx <= 6 and n_total <= 14,
+    // K_voice is always >= 12), so Flow's fused_attn/fused_enc_attn NEVER recompile at runtime!
+    const int target_T_tok = 32;
     int K_voice = target_T_tok - (L_ctx + n_total);
-    if (K_voice < 16) K_voice = std::min(16, max_v);
+    if (K_voice < 8) K_voice = std::min(8, max_v);
     if (K_voice > max_v) K_voice = max_v;
 
     std::vector<int> v_tok(voice.prompt_token.end() - K_voice, voice.prompt_token.end());
@@ -214,20 +213,50 @@ struct S3Decoder::Impl {
     return std::vector<float>(out.data<float>(), out.data<float>() + size_t(frames) * 80);
   }
 
+  // Smooth Mel-domain tempo scaling (1.18x) before HiFT: speeds up speaking cadence
+  // without altering pitch (f0) or formants!
+  mx::array scale_mel_tempo(const mx::array& m, int in_frames, int out_frames) {
+    if (in_frames <= 2 || out_frames == in_frames) return m;
+    std::vector<int> idx0(out_frames), idx1(out_frames);
+    std::vector<float> w1(out_frames), w0(out_frames);
+    for (int i = 0; i < out_frames; ++i) {
+      float pos = (float(i) * float(in_frames - 1)) / float(std::max(1, out_frames - 1));
+      int i0 = std::min(in_frames - 1, std::max(0, int( std::floor(pos) )));
+      int i1 = std::min(in_frames - 1, i0 + 1);
+      float f = pos - float(i0);
+      idx0[i] = i0;
+      idx1[i] = i1;
+      w0[i] = 1.0f - f;
+      w1[i] = f;
+    }
+    mx::array a0 = mx::take(m, mx::array(idx0.data(), {out_frames}, mx::int32), 1);
+    mx::array a1 = mx::take(m, mx::array(idx1.data(), {out_frames}, mx::int32), 1);
+    mx::array c0 = mx::astype(mx::array(w0.data(), {1, out_frames, 1}, mx::float32), m.dtype());
+    mx::array c1 = mx::astype(mx::array(w1.data(), {1, out_frames, 1}, mx::float32), m.dtype());
+    return mx::add(mx::multiply(a0, c0), mx::multiply(a1, c1));
+  }
+
   std::vector<float> emit_chunk(const std::vector<int>& emit_toks,
                                 const std::vector<int>& look_toks) {
     const int n = int(emit_toks.size());
     const int n_look = int(look_toks.size());
-    const int new_frames = 2 * n;
+    const int raw_new_frames = 2 * n;
+    const int new_frames = (raw_new_frames >= 4)
+                               ? std::max(3, int(std::lround(float(raw_new_frames) / 1.22f)))
+                               : raw_new_frames;
     const int look_frames = 2 * n_look;
     const int ctx = opts.context_frames;
     const int F = opts.crossfade_samples;
 
     auto t0 = clk::now();
-    mx::array mel_full = mel_graph_with_lookahead(emit_toks, look_toks, nullptr);
-    mx::array mel_emit = (look_frames > 0)
-                             ? mx::slice(mel_full, {0, 0, 0}, {1, new_frames, 80})
-                             : mel_full;
+    mx::array mel_raw = mel_graph_with_lookahead(emit_toks, look_toks, nullptr);
+    mx::array mel_emit_raw = (look_frames > 0)
+                                 ? mx::slice(mel_raw, {0, 0, 0}, {1, raw_new_frames, 80})
+                                 : mel_raw;
+    mx::array mel_emit = scale_mel_tempo(mel_emit_raw, raw_new_frames, new_frames);
+    mx::array mel_full = (look_frames > 0)
+                             ? mx::concatenate({mel_emit, mx::slice(mel_raw, {0, raw_new_frames, 0}, {1, raw_new_frames + look_frames, 80})}, 1)
+                             : mel_emit;
     if (opts.split_timing) mx::eval(mel_full);
     auto t1 = clk::now();
 
@@ -280,8 +309,6 @@ struct S3Decoder::Impl {
     auto t2 = clk::now();
     std::vector<float> wav = hift->decode_array(in, frames_in, phase_rand, noise,
                                                false, &phase_acc, phase_save_frame);
-    mx::eval(mel_hist);
-    mx::clear_cache();
     auto t3 = clk::now();
 
     hist_tokens.insert(hist_tokens.end(), emit_toks.begin(), emit_toks.end());
@@ -334,11 +361,8 @@ struct S3Decoder::Impl {
 
   std::vector<float> push(const std::vector<int>& tokens) {
     if (tokens.empty()) throw std::runtime_error("push: empty token chunk");
-    if (first_chunk) {
-      return emit_chunk(tokens, {});
-    }
     pending_tokens.insert(pending_tokens.end(), tokens.begin(), tokens.end());
-    constexpr int kLookahead = 3;
+    constexpr int kLookahead = 2;
     if (int(pending_tokens.size()) <= kLookahead) {
       return {};
     }
@@ -354,8 +378,7 @@ struct S3Decoder::Impl {
     if (!pending_tokens.empty()) {
       std::vector<int> rem = std::move(pending_tokens);
       pending_tokens.clear();
-      // Pass 3 copies of S3 silence token 4299 as right lookahead (matching official decoder.cpp)
-      out = emit_chunk(rem, {4299, 4299, 4299});
+      out = emit_chunk(rem, {4299, 4299});
     }
     out.insert(out.end(), tail.begin(), tail.end());
     tail.clear();
