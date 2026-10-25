@@ -813,14 +813,29 @@ kernel void k_sample_prep(device const SampleU& u [[buffer(0)]],
 
   uint nwin = min(gen, u.window);
   uint rp = state[kStateRingPos];
-  for (uint i = tid; i < nwin; i += kThreads) {
-    uint slot = (rp + kRingMask + 1u - nwin + i) & kRingMask;
+  if (tid < nwin) {
+    // state[kStateRingPos] is the slot of the most recent token, so the window is
+    // slots rp-nwin+1 .. rp. Reading it one slot low would leave the just-drawn
+    // token unpenalised and pull in a stale slot from before the window.
+    uint slot = (rp + kRingMask + 2u - nwin + tid) & kRingMask;
     uint t = state[kStateRing + slot];
-    if (t == u.exempt0 || t == u.exempt1) continue;
-    uint j = t - u.slice_start;
-    if (j >= u.rows) continue;
-    float v = logits[j];
-    logits[j] = (v < 0.0f) ? v * u.penalty : v / u.penalty;
+    if (t != u.exempt0 && t != u.exempt1) {
+      bool dup = false;
+      for (uint k = 0; k < tid; ++k) {
+        uint s2 = (rp + kRingMask + 2u - nwin + k) & kRingMask;
+        if (state[kStateRing + s2] == t) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) {
+        uint j = t - u.slice_start;
+        if (j < u.rows) {
+          float v = logits[j];
+          logits[j] = (v < 0.0f) ? v * u.penalty : v / u.penalty;
+        }
+      }
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -938,7 +953,7 @@ kernel void k_sample_draw(device const DrawU& u [[buffer(0)]],
     const uint top = kDrawN - 1u;
     float vmax = shv[top];
     float sum = 0.0f;
-    for (uint i = 0; i < n; ++i) sum += exp(shv[i] - vmax);
+    for (uint i = 0; i < n; ++i) sum += exp(shv[kDrawN - n + i] - vmax);
     float inv = 1.0f / sum;
     float pmax = inv;  // probability of the top candidate
     float minp = u.min_p * pmax;
