@@ -91,13 +91,14 @@ struct S3Decoder::Impl {
   S3Timing timing;
 
   void init_voice() {
-    const int K = std::min(opts.prompt_tokens, int(voice.prompt_token.size()));
+    const int K = std::min(opts.prompt_tokens > 0 ? opts.prompt_tokens : 50,
+                           int(voice.prompt_token.size()));
     if (voice.prompt_frames < 2 * K)
       throw std::runtime_error("voice prompt_feat too short for K");
-    prompt_token.assign(voice.prompt_token.end() - K, voice.prompt_token.end());
-    const size_t off = size_t(voice.prompt_frames - 2 * K) * 80;
-    prompt_feat.assign(voice.prompt_feat.begin() + off,
-                       voice.prompt_feat.begin() + off + size_t(2 * K) * 80);
+    // Match vocoder.py:_truncate_prompt: slice the FIRST K tokens and 2*K frames
+    prompt_token.assign(voice.prompt_token.begin(), voice.prompt_token.begin() + K);
+    prompt_feat.assign(voice.prompt_feat.begin(),
+                       voice.prompt_feat.begin() + size_t(2 * K) * 80);
     spks = flow->speaker(voice.xvec);
     reset_chunk_state();
     draw_phase_rand();
@@ -167,16 +168,13 @@ struct S3Decoder::Impl {
     const int L_ctx = first_chunk ? 0 : std::min(12, cur_tok_offset);
     const int start_tok = cur_tok_offset - L_ctx;
 
-    // Keep K_voice constant (32 tokens = 64 mel frames) across all streaming chunks so voice
-    // conditioning never shifts between chunks (or use opts.prompt_tokens when z is supplied).
-    const int K_voice = (z != nullptr && opts.prompt_tokens > 0)
-                            ? std::min(opts.prompt_tokens, max_v)
-                            : std::min(32, max_v);
+    // Keep K_voice constant across all streaming chunks, slicing from the start of the
+    // reference clip to match vocoder.py:_truncate_prompt (ref["prompt_token"][:, :n]).
+    const int K_voice = std::min(opts.prompt_tokens > 0 ? opts.prompt_tokens : 50, max_v);
 
-    std::vector<int> v_tok(voice.prompt_token.end() - K_voice, voice.prompt_token.end());
-    const size_t v_off = size_t(voice.prompt_frames - 2 * K_voice) * 80;
-    std::vector<float> v_feat(voice.prompt_feat.begin() + v_off,
-                              voice.prompt_feat.begin() + v_off + size_t(2 * K_voice) * 80);
+    std::vector<int> v_tok(voice.prompt_token.begin(), voice.prompt_token.begin() + K_voice);
+    std::vector<float> v_feat(voice.prompt_feat.begin(),
+                              voice.prompt_feat.begin() + size_t(2 * K_voice) * 80);
 
     std::vector<int> all_toks;
     all_toks.reserve(size_t(L_ctx + n_total));
@@ -191,7 +189,7 @@ struct S3Decoder::Impl {
       z_chunk.resize(size_t(80) * T_all);
       for (int c = 0; c < 80; ++c) {
         float* dst = z_chunk.data() + size_t(c) * T_all;
-        std::memcpy(dst, z_voice.data() + size_t(c) * 200 + (200 - 2 * K_voice), size_t(2 * K_voice) * sizeof(float));
+        std::memcpy(dst, z_voice.data() + size_t(c) * 200, size_t(2 * K_voice) * sizeof(float));
         std::memcpy(dst + 2 * K_voice,
                     z_utt.data() + size_t(c) * z_utt_frames + 2 * start_tok,
                     size_t(2 * (L_ctx + n_total)) * sizeof(float));
@@ -302,8 +300,16 @@ struct S3Decoder::Impl {
     std::vector<float> body(wav.begin() + std::ptrdiff_t(drop), wav.end());
 
     if (first_chunk) {
-      const size_t ramp = std::min<size_t>(64, body.size());
-      for (size_t i = 0; i < ramp; ++i) body[i] *= float(i) / float(ramp);
+      // Apply the exact 960-sample trim_fade from s3gen.py:4119 / vocoder.py:155:
+      // first 480 samples (20ms) zeroed to suppress reference-prompt spillover,
+      // followed by a 480-sample raised-cosine fade-in.
+      const size_t n_zero = std::min<size_t>(480, body.size());
+      for (size_t i = 0; i < n_zero; ++i) body[i] = 0.0f;
+      const size_t n_fade = std::min<size_t>(960, body.size());
+      for (size_t i = 480; i < n_fade; ++i) {
+        float c = std::cos(float(M_PI) * (1.0f - float(i - 480) / 479.0f));
+        body[i] *= 0.5f * (1.0f + c);
+      }
     }
 
     std::vector<float> out;
@@ -360,6 +366,15 @@ struct S3Decoder::Impl {
 
   std::vector<float> finish() {
     std::vector<float> out;
+    while (int(pending_tokens.size()) > 12) {
+      std::vector<int> emit_toks(pending_tokens.begin(), pending_tokens.begin() + 12);
+      std::vector<int> look_toks(pending_tokens.begin() + 12,
+                                 pending_tokens.begin() + std::min<size_t>(pending_tokens.size(), 16));
+      while (int(look_toks.size()) < 4) look_toks.push_back(4299);
+      pending_tokens.erase(pending_tokens.begin(), pending_tokens.begin() + 12);
+      std::vector<float> chunk_pcm = emit_chunk(emit_toks, look_toks);
+      out.insert(out.end(), chunk_pcm.begin(), chunk_pcm.end());
+    }
     if (!pending_tokens.empty()) {
       std::vector<int> rem = std::move(pending_tokens);
       pending_tokens.clear();
@@ -367,7 +382,8 @@ struct S3Decoder::Impl {
       // while HiFT only uses 3 silence tokens of right-context lookahead, matching vocoder.py!
       const int n_pad = std::max(3, 16 - int(rem.size()));
       std::vector<int> look_toks(size_t(n_pad), 4299);
-      out = emit_chunk(rem, look_toks, 3);
+      std::vector<float> fin_pcm = emit_chunk(rem, look_toks, 3);
+      out.insert(out.end(), fin_pcm.begin(), fin_pcm.end());
     }
     out.insert(out.end(), tail.begin(), tail.end());
     tail.clear();

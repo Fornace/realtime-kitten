@@ -99,7 +99,7 @@ bool has_expression_markup(const std::string& s) {
         return true;
       }
     } else if (s.compare(i, 3, "(((") == 0) {
-      const size_t close = s.find(")))", i + 3);
+      const size_t close = s.find("))", i + 3);
       if (close != std::string::npos && close > i + 3 && close - (i + 3) <= 80 &&
           s.find_first_of("()\n", i + 3) >= close) {
         return true;
@@ -169,7 +169,31 @@ std::string squeeze_spaces(const std::string& s) {
 // emotion, while `{emo: 1}` only switches emotion conditioning on), and every
 // other bracketed/parenthesised span is rewritten to comma-separated spoken text
 // rather than deleted, so "section [3]" still speaks its contents.
-std::string normalize_kitten_text(const std::string& raw, bool* out_expr) {
+std::string normalize_kitten_text(const std::string& raw_in, bool* out_expr) {
+  // Pre-clean newlines, em/en dashes, and ellipsis per text.py:100-165
+  std::string raw;
+  raw.reserve(raw_in.size() + 8);
+  for (size_t i = 0; i < raw_in.size();) {
+    if (raw_in[i] == '\r' || raw_in[i] == '\n') {
+      raw.push_back(' ');
+      ++i;
+    } else if (raw_in.compare(i, 3, "\xe2\x80\x94") == 0 ||
+               raw_in.compare(i, 3, "\xe2\x80\x93") == 0) {
+      raw += ", ";
+      i += 3;
+    } else if (raw_in.compare(i, 3, "\xe2\x80\xa6") == 0) {
+      raw += ", ";
+      i += 3;
+    } else if (raw_in.compare(i, 3, "...") == 0) {
+      raw += ", ";
+      i += 3;
+    } else if (raw_in.compare(i, 2, "--") == 0) {
+      raw += ", ";
+      i += 2;
+    } else {
+      raw.push_back(raw_in[i++]);
+    }
+  }
   if (out_expr) *out_expr = has_expression_markup(raw);
   std::string out;
   out.reserve(raw.size() + 8);
@@ -204,12 +228,17 @@ std::string normalize_kitten_text(const std::string& raw, bool* out_expr) {
       }
     } else if (c == '(') {
       if (raw.compare(i, 3, "(((") == 0) {
-        const size_t close = raw.find(")))", i + 3);
-        if (close != std::string::npos && close > i + 3 && close - (i + 3) <= 80 &&
-            raw.find_first_of("()\n", i + 3) >= close) {
-          protected_spans.push_back({out.size(), out.size() + close + 3 - i});
-          out.append(raw, i, close + 3 - i);
-          i = close + 3;
+        // Accept both well-formed ))) and LLM 2-paren slip )) as emphasis close
+        const size_t close2 = raw.find("))", i + 3);
+        if (close2 != std::string::npos && close2 > i + 3 && close2 - (i + 3) <= 80 &&
+            raw.find_first_of("()\n", i + 3) >= close2) {
+          size_t end_parens = close2 + 2;
+          while (end_parens < raw.size() && raw[end_parens] == ')') ++end_parens;
+          std::string word = raw.substr(i + 3, close2 - (i + 3));
+          size_t span_start = out.size();
+          out += "(((" + word + ")))";
+          protected_spans.push_back({span_start, out.size()});
+          i = end_parens;
           continue;
         }
       } else {
@@ -237,15 +266,25 @@ std::string normalize_kitten_text(const std::string& raw, bool* out_expr) {
     }
     break;
   }
+  if (out.empty()) return "";
 
-  int alpha_count = 0;
-  for (unsigned char c : out) {
-    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 0xC0) alpha_count++;
+  // Recompute protected spans after spacing normalization so capitalization skips tags
+  protected_spans.clear();
+  for (size_t i = 0; i < out.size(); ++i) {
+    if (out[i] == '[') {
+      size_t cl = out.find(']', i + 1);
+      if (cl != std::string::npos && is_expression_tag(ascii_lower(out.substr(i + 1, cl - i - 1)))) {
+        protected_spans.push_back({i, cl + 1});
+        i = cl;
+      }
+    } else if (out[i] == '<') {
+      size_t cl = out.find('>', i + 1);
+      if (cl != std::string::npos && is_vocal_event_tag(ascii_lower(out.substr(i + 1, cl - i - 1)))) {
+        protected_spans.push_back({i, cl + 1});
+        i = cl;
+      }
+    }
   }
-  if (alpha_count < 2) return "";
-
-  // `_capitalize_and_terminate` runs on the tag-protected text, so the first
-  // alphabetic character it may touch is never inside a tag.
   auto in_protected = [&protected_spans](size_t i) {
     for (auto& s : protected_spans) {
       if (i >= s.first && i < s.second) return true;
@@ -253,16 +292,28 @@ std::string normalize_kitten_text(const std::string& raw, bool* out_expr) {
     return false;
   };
   for (size_t i = 0; i < out.size(); ++i) {
-    const char c = out[i];
-    if (c >= 'a' && c <= 'z' && !in_protected(i)) {
+    if (in_protected(i)) continue;
+    const unsigned char c = static_cast<unsigned char>(out[i]);
+    if (c >= 'a' && c <= 'z') {
       out[i] = char(c - 'a' + 'A');
       break;
     }
-    if (c >= 'A' && c <= 'Z' && !in_protected(i)) break;
+    if (c >= 'A' && c <= 'Z') break;
+    // UTF-8 Latin-1 lowercase (à, è, é, ì, ò, ù: 0xC3 0xA0..0xBF -> 0xC3 0x80..0x9F)
+    if (c == 0xC3 && i + 1 < out.size()) {
+      unsigned char c2 = static_cast<unsigned char>(out[i + 1]);
+      if (c2 >= 0xA0 && c2 <= 0xBF && c2 != 0xB7) {
+        out[i + 1] = char(c2 - 0x20);
+        break;
+      }
+      if (c2 >= 0x80 && c2 <= 0x9F) break;
+    }
   }
 
+  // Always terminate even when ending in ))) (matches text.py sentinel-protected behavior)
   const unsigned char last = static_cast<unsigned char>(out.back());
-  if (last != '.' && last != '!' && last != '?' && last != '"' && last != '\'' && last != ')') {
+  const bool ends_emphasis = out.size() >= 3 && out.compare(out.size() - 3, 3, ")))") == 0;
+  if (ends_emphasis || (last != '.' && last != '!' && last != '?' && last != '"' && last != '\'' && last != ')')) {
     out.push_back('.');
   }
   return out;
@@ -419,7 +470,7 @@ extern "C" bool rtk_set_voice(rtk_engine_t* eng, const char* voice_name, char* e
     if (!eng->s3) {
       vocoder::S3Options s3_opts;
       s3_opts.prompt_tokens = 50;
-      s3_opts.context_frames = 4;
+      s3_opts.context_frames = 6;
       s3_opts.crossfade_samples = 240;
       s3_opts.quant_acts = false;
       s3_opts.dtype = "f16";
@@ -484,6 +535,14 @@ extern "C" bool rtk_synthesize_stream(rtk_engine_t* eng, const char* text_utf8,
                                       rtk_pcm_callback_t cb, void* user_data,
                                       rtk_metrics_t* out_metrics,
                                       char* err_buf, size_t err_cap) {
+  return rtk_synthesize_stream_ex(eng, text_utf8, false, true, cb, user_data, out_metrics, err_buf, err_cap);
+}
+
+extern "C" bool rtk_synthesize_stream_ex(rtk_engine_t* eng, const char* text_utf8,
+                                         bool s3_cont, bool s3_flush,
+                                         rtk_pcm_callback_t cb, void* user_data,
+                                         rtk_metrics_t* out_metrics,
+                                         char* err_buf, size_t err_cap) {
   if (!eng || !text_utf8 || !eng->s3) {
     set_err(err_buf, err_cap, "engine not initialized or null text");
     return false;
@@ -496,6 +555,10 @@ extern "C" bool rtk_synthesize_stream(rtk_engine_t* eng, const char* text_utf8,
     bool expr = false;
     std::string txt = normalize_kitten_text(std::string(text_utf8), &expr);
     if (txt.empty()) {
+      if (s3_flush && s3_cont) {
+        std::vector<float> tail = eng->s3->finish();
+        if (!tail.empty() && cb) cb(tail.data(), tail.size(), 0, user_data);
+      }
       if (out_metrics) *out_metrics = m;
       return true;
     }
@@ -509,7 +572,9 @@ extern "C" bool rtk_synthesize_stream(rtk_engine_t* eng, const char* text_utf8,
     }
     eng->prefilled_ready = false;
 
-    eng->s3->reset();
+    if (!s3_cont) {
+      eng->s3->reset();
+    }
     const int max_tokens = chunk_token_budget(txt.size());
 
     int generated = 0;
@@ -553,7 +618,7 @@ extern "C" bool rtk_synthesize_stream(rtk_engine_t* eng, const char* text_utf8,
       if (!s3_toks.empty()) {
         pcm = eng->s3->push(s3_toks);
       }
-      if (ended || generated >= max_tokens) {
+      if ((ended || generated >= max_tokens) && s3_flush) {
         std::vector<float> tail = eng->s3->finish();
         pcm.insert(pcm.end(), tail.begin(), tail.end());
       }

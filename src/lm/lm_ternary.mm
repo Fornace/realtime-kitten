@@ -1512,18 +1512,20 @@ void TernaryLM::Impl::prepare_sampling_uniforms() {
   sample.min_p = settings.min_p;
   sample.penalty = settings.repetition_penalty;
   sample.run_penalty = settings.token_run_penalty;
-  sample.top_k = uint32_t(std::min(settings.top_k, 128));
-  sample.run_grace = uint32_t(settings.token_run_grace);
+  const int clamped_topk = std::max(1, std::min(settings.top_k, 128));
+  const int clamped_win = std::max(0, std::min(settings.repetition_window, 64));
+  sample.top_k = uint32_t(clamped_topk);
+  sample.run_grace = uint32_t(std::max(1, settings.token_run_grace));
   sample.audio_lo = uint32_t(kAudioBase);
   sample.audio_hi = uint32_t(kAudioBase + kAudioCount);
-  sample.window = uint32_t(settings.repetition_window);
+  sample.window = uint32_t(clamped_win);
   sample.exempt0 = uint32_t(kSpeechEnd);
   sample.exempt1 = uint32_t(kStop);
   sample.ring = 8;
   write_uniform(slot_sample, &sample, sizeof(sample));
 
   UniformDraw draw{};
-  draw.count = uint32_t(std::min(settings.top_k, 128));
+  draw.count = uint32_t(clamped_topk);
   draw.top_p = settings.top_p;
   draw.min_p = settings.min_p;
   draw.speech_end = uint32_t(kSpeechEnd);
@@ -1536,7 +1538,10 @@ void TernaryLM::Impl::prepare_sampling_uniforms() {
 std::vector<int32_t> TernaryLM::Impl::generate_impl(int max_new_tokens, bool stop_on_end) {
   if (!prefilled) throw std::runtime_error("prefill a segment before decoding");
   prepare_sampling_uniforms();
-  const int batch_max = 256;
+  if (position + max_new_tokens > options.kv_capacity) {
+    max_new_tokens = std::max(0, options.kv_capacity - position);
+  }
+  const int batch_max = 248;
   int produced = 0;
   double decode_ms = 0.0;
   int decode_steps = 0;

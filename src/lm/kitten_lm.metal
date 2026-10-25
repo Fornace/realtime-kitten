@@ -809,7 +809,7 @@ kernel void k_sample_prep(device const SampleU& u [[buffer(0)]],
   if (tid == 0 && last >= u.audio_lo && last < u.audio_hi && run >= u.run_grace) {
     logits[last - u.slice_start] -= float(run - u.run_grace + 1) * u.run_penalty;
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
   uint nwin = min(gen, u.window);
   uint rp = state[kStateRingPos];
@@ -837,10 +837,10 @@ kernel void k_sample_prep(device const SampleU& u [[buffer(0)]],
       }
     }
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
   for (uint i = tid; i < u.rows; i += kThreads) logits[i] /= u.temperature;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
   uint k = min(u.top_k, u.rows);
   uint threshold_key = 0u;

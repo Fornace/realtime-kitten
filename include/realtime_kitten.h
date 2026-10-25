@@ -66,6 +66,16 @@ bool rtk_synthesize_stream(rtk_engine_t* eng, const char* text_utf8,
                            rtk_metrics_t* out_metrics,
                            char* err_buf, size_t err_cap);
 
+// Multi-clause continuation variant: when s3_cont is true, S3Decoder keeps its
+// mel history, HiFT harmonic phase accumulator, and 240-sample crossfade tail
+// from the previous clause; when s3_flush is false, finish() is deferred so the
+// next clause crossfades seamlessly into this clause's tail!
+bool rtk_synthesize_stream_ex(rtk_engine_t* eng, const char* text_utf8,
+                              bool s3_cont, bool s3_flush,
+                              rtk_pcm_callback_t cb, void* user_data,
+                              rtk_metrics_t* out_metrics,
+                              char* err_buf, size_t err_cap);
+
 #ifdef __cplusplus
 }
 #endif
