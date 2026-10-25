@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <mlx/mlx.h>
+#include <mlx/memory.h>
 
 #include "flow.h"
 #include "hift.h"
@@ -103,6 +104,8 @@ struct S3Decoder::Impl {
   }
 
   void reset_chunk_state() {
+    mx::set_cache_limit(16 * 1024 * 1024);
+    mx::clear_cache();
     mel_hist = mx::zeros({1, 0, 80}, hist_f16 ? mx::float16 : mx::float32);
     mel_frames = 0;
     hist_tokens.clear();
@@ -354,6 +357,7 @@ struct S3Decoder::Impl {
     }
     out.insert(out.end(), tail.begin(), tail.end());
     tail.clear();
+    mx::clear_cache();
     timing.tokens = 0;
     timing.samples = out.size();
     timing.flow_ms = timing.hift_ms = timing.total_ms = 0.0;
