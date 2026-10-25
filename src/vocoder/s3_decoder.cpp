@@ -280,6 +280,8 @@ struct S3Decoder::Impl {
     auto t2 = clk::now();
     std::vector<float> wav = hift->decode_array(in, frames_in, phase_rand, noise,
                                                false, &phase_acc, phase_save_frame);
+    mx::eval(mel_hist);
+    mx::clear_cache();
     auto t3 = clk::now();
 
     hist_tokens.insert(hist_tokens.end(), emit_toks.begin(), emit_toks.end());
