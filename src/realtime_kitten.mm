@@ -290,7 +290,12 @@ extern "C" bool rtk_synthesize_stream(rtk_engine_t* eng, const char* text_utf8,
           int tok = int(id - kitten::kAudioBase);
           if (tok == 4299) {
             if (!seen_voiced) continue;
-            if (++sil_run > 2) continue;
+            ++sil_run;
+            if (sil_run >= 6) {
+              ended = true;
+              break;
+            }
+            if (sil_run > 2) continue;
           } else {
             seen_voiced = true;
             sil_run = 0;
@@ -317,7 +322,10 @@ extern "C" bool rtk_synthesize_stream(rtk_engine_t* eng, const char* text_utf8,
         pcm.insert(pcm.end(), tail.begin(), tail.end());
       }
       double s3_dt = now_ms() - t_s3;
-      if (pcm.empty()) continue;
+      if (pcm.empty()) {
+        if (cb && !cb(nullptr, 0, chunk_idx, user_data)) break;
+        continue;
+      }
       if (chunk_idx == 0) {
         m.first_chunk_s3_ms = s3_dt;
         m.first_pcm_ms = now_ms() - t_start;
