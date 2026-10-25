@@ -1523,7 +1523,7 @@ void TernaryLM::Impl::prepare_sampling_uniforms() {
   write_uniform(slot_sample, &sample, sizeof(sample));
 
   UniformDraw draw{};
-  draw.count = uint32_t(std::min(settings.top_k, kSliceRows));
+  draw.count = uint32_t(std::min(settings.top_k, 128));
   draw.top_p = settings.top_p;
   draw.min_p = settings.min_p;
   draw.speech_end = uint32_t(kSpeechEnd);
@@ -1702,8 +1702,10 @@ void TernaryLM::reset_decode() {
   st[kStateLast] = uint32_t(last);
   st[kStateRun] = run;
   st[kStateRingPos] = 63;  // next append lands in slot 0
-  st[kStateRng] = impl_->settings.seed_hi;
-  st[kStateRng + 1] = impl_->settings.seed_lo;
+  static uint32_t utter_seq = 0;
+  uint32_t mix = ++utter_seq * 0x9E3779B9u;
+  st[kStateRng] = impl_->settings.seed_hi ^ mix;
+  st[kStateRng + 1] = impl_->settings.seed_lo ^ (mix * 0x85EBCA6Bu + 1u);
   uint32_t* tokens = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>([impl_->actbuf contents]) +
                                                   impl_->act.tokens);
   tokens[0] = uint32_t(last);

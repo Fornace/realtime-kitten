@@ -142,9 +142,9 @@ extern "C" bool rtk_set_voice(rtk_engine_t* eng, const char* voice_name, char* e
 
     if (!eng->s3) {
       vocoder::S3Options s3_opts;
-      s3_opts.prompt_tokens = eng->cfg.prompt_context_k > 0 ? eng->cfg.prompt_context_k : 4;
-      s3_opts.context_frames = 2;
-      s3_opts.crossfade_samples = 120;
+      s3_opts.prompt_tokens = eng->cfg.prompt_context_k > 0 ? eng->cfg.prompt_context_k : 16;
+      s3_opts.context_frames = 10;
+      s3_opts.crossfade_samples = 480;
       s3_opts.quant_acts = false;
       s3_opts.dtype = "f16";
       eng->s3.reset(vocoder::S3Decoder::load(
@@ -163,18 +163,76 @@ extern "C" bool rtk_set_voice(rtk_engine_t* eng, const char* voice_name, char* e
   }
 }
 
+static std::string normalize_kitten_text(const std::string& raw, bool* out_expr) {
+  if (out_expr) *out_expr = has_expression_markup(raw);
+  auto is_known_emotion = [](const std::string& low) {
+    static const char* kEmotion[] = {
+        "angry", "contemplative", "excited", "joyful", "mundane",
+        "nervous", "sad", "stern", "surprised", "tender"
+    };
+    for (const char* t : kEmotion) {
+      if (low == t) return true;
+    }
+    return false;
+  };
+  std::string cleaned;
+  cleaned.reserve(raw.size() + 4);
+  for (size_t i = 0; i < raw.size();) {
+    if (raw[i] == '[') {
+      size_t close = raw.find(']', i + 1);
+      if (close != std::string::npos && close - i <= 32) {
+        std::string inner = raw.substr(i + 1, close - i - 1);
+        std::string low = inner;
+        for (char& c : low) {
+          if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+        }
+        if (is_known_emotion(low)) {
+          cleaned += "[" + low + "]";
+          if (close + 1 < raw.size() && raw[close + 1] != ' ') cleaned.push_back(' ');
+        } else if (!inner.empty()) {
+          cleaned += ", " + inner + ",";
+        }
+        i = close + 1;
+        continue;
+      }
+    }
+    cleaned.push_back(raw[i++]);
+  }
+  while (!cleaned.empty()) {
+    unsigned char c = static_cast<unsigned char>(cleaned.back());
+    if (c <= 0x20 || c == ',' || c == ';' || c == ':' || c == '-') {
+      cleaned.pop_back();
+      continue;
+    }
+    break;
+  }
+  int alpha_count = 0;
+  for (unsigned char c : cleaned) {
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 0xC0) alpha_count++;
+  }
+  if (alpha_count < 2) return "";
+  unsigned char last = static_cast<unsigned char>(cleaned.back());
+  if (last != '.' && last != '!' && last != '?' && last != '"' && last != '\'' && last != ')') {
+    cleaned.push_back('.');
+  }
+  return cleaned;
+}
+
 extern "C" bool rtk_prefill_text_Async(rtk_engine_t* eng, const char* text_utf8, bool expressive, char* err_buf, size_t err_cap) {
   if (!eng || !text_utf8) {
     set_err(err_buf, err_cap, "invalid arguments");
     return false;
   }
   try {
-    std::string txt(text_utf8);
+    bool expr = false;
+    std::string txt = normalize_kitten_text(std::string(text_utf8), &expr);
+    if (txt.empty()) return true;
+    expr = expr || expressive;
     kitten::DecodeSettings ds = eng->lm.settings();
-    ds.temperature = 0.9f;
-    ds.top_p = 0.9f;
+    ds.temperature = expr ? 0.9f : 0.8f;
+    ds.top_p = expr ? 0.9f : 0.8f;
     eng->lm.set_settings(ds);
-    eng->lm.prefill_text(txt, eng->emo_tokens);
+    eng->lm.prefill_text(txt, expr ? eng->emo_tokens : std::vector<int32_t>{});
     eng->prefilled_ready = true;
     eng->prefilled_text = txt;
     return true;
@@ -195,48 +253,19 @@ extern "C" bool rtk_synthesize_stream(rtk_engine_t* eng, const char* text_utf8,
   try {
     rtk_metrics_t m{};
     m.voice_bake_ms = eng->lm.timings().voice_prefill_ms;
-    std::string txt(text_utf8);
     const double t_start = now_ms();
 
-    // Strip [bracket] labels, ensure terminal punctuation (as in official kitten::terminate),
-    // and enable {emo: 1} when expression markup (<laugh>, <giggle>, <sigh>, <gasp>, (((...)))) is present!
-    {
-      std::string cleaned;
-      cleaned.reserve(txt.size());
-      for (size_t i = 0; i < txt.size();) {
-        if (txt[i] == '[') {
-          size_t close = txt.find(']', i + 1);
-          if (close != std::string::npos && close - i <= 32) {
-            i = close + 1;
-            while (i < txt.size() && txt[i] == ' ') i++;
-            continue;
-          }
-        }
-        cleaned.push_back(txt[i++]);
-      }
-      while (!cleaned.empty() && static_cast<unsigned char>(cleaned.back()) <= 0x20) {
-        cleaned.pop_back();
-      }
-      int alpha_count = 0;
-      for (unsigned char c : cleaned) {
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 0xC0) alpha_count++;
-      }
-      if (alpha_count < 2) {
-        if (out_metrics) *out_metrics = m;
-        return true;
-      }
-      char last = cleaned.back();
-      if (last != '.' && last != '!' && last != '?' && last != '>') {
-        cleaned.push_back('.');
-      }
-      txt = cleaned;
+    bool expr = false;
+    std::string txt = normalize_kitten_text(std::string(text_utf8), &expr);
+    if (txt.empty()) {
+      if (out_metrics) *out_metrics = m;
+      return true;
     }
 
     if (!(eng->prefilled_ready && eng->prefilled_text == txt)) {
-      bool expr = has_expression_markup(txt);
       kitten::DecodeSettings ds = eng->lm.settings();
-      ds.temperature = expr ? 0.9f : 0.85f;
-      ds.top_p = expr ? 0.9f : 0.85f;
+      ds.temperature = expr ? 0.9f : 0.8f;
+      ds.top_p = expr ? 0.9f : 0.8f;
       eng->lm.set_settings(ds);
       eng->lm.prefill_text(txt, expr ? eng->emo_tokens : std::vector<int32_t>{});
       m.text_prefill_ms = eng->lm.timings().text_prefill_ms;

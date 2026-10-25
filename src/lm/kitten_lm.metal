@@ -952,7 +952,7 @@ kernel void k_sample_draw(device const DrawU& u [[buffer(0)]],
     const uint top = kDrawN - 1u;
     float vmax = shv[top];
     float sum = 0.0f;
-    for (uint i = 0; i < n; ++i) sum += exp(shv[i] - vmax);
+    for (uint i = 0; i < n; ++i) sum += exp(shv[kDrawN - n + i] - vmax);
     float inv = 1.0f / sum;
     float pmax = inv;  // probability of the top candidate
     float minp = u.min_p * pmax;

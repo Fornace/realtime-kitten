@@ -166,11 +166,10 @@ struct S3Decoder::Impl {
 
     int target_T_tok = 64;
     if (first_chunk && hist_tokens.empty() && n_look == 0) {
-      const int want_v = int(prompt_token.size());
-      target_T_tok = (want_v + n_emit <= 8) ? (want_v + n_emit) : 20;
+      target_T_tok = 20;
     }
     int K_voice = target_T_tok - (L_ctx + n_total);
-    if (K_voice < 4) K_voice = 4;
+    if (K_voice < 16) K_voice = std::min(16, max_v);
     if (K_voice > max_v) K_voice = max_v;
 
     std::vector<int> v_tok(voice.prompt_token.end() - K_voice, voice.prompt_token.end());
@@ -196,7 +195,8 @@ struct S3Decoder::Impl {
 
     mx::array m_all = flow->mel_array(all_toks, v_tok, v_feat,
                                       2 * K_voice, spks, z_chunk.data(), 1, false);
-    return mx::slice(m_all, {0, 2 * L_ctx, 0}, {1, 2 * (L_ctx + n_emit), 80});
+    // Keep the 2 * n_look lookahead mel frames so HiFT receives right-hand context!
+    return mx::slice(m_all, {0, 2 * L_ctx, 0}, {1, 2 * (L_ctx + n_total), 80});
   }
 
   mx::array mel_graph(const std::vector<int>& tokens, const float* z) {
@@ -214,38 +214,45 @@ struct S3Decoder::Impl {
   std::vector<float> emit_chunk(const std::vector<int>& emit_toks,
                                 const std::vector<int>& look_toks) {
     const int n = int(emit_toks.size());
+    const int n_look = int(look_toks.size());
     const int new_frames = 2 * n;
+    const int look_frames = 2 * n_look;
     const int ctx = opts.context_frames;
     const int F = opts.crossfade_samples;
 
     auto t0 = clk::now();
-    mx::array mel = mel_graph_with_lookahead(emit_toks, look_toks, nullptr);
-    if (opts.split_timing) mx::eval(mel);
+    mx::array mel_full = mel_graph_with_lookahead(emit_toks, look_toks, nullptr);
+    mx::array mel_emit = (look_frames > 0)
+                             ? mx::slice(mel_full, {0, 0, 0}, {1, new_frames, 80})
+                             : mel_full;
+    if (opts.split_timing) mx::eval(mel_full);
     auto t1 = clk::now();
 
     const int overlap_frames = first_chunk ? 0 : 1;
     const int keep = std::min(ctx + overlap_frames, mel_frames);
-    const int frames_in = keep + new_frames;
-    mx::array in = mel;
+    const int emitted_in = keep + new_frames;
+    const int frames_in = emitted_in + look_frames;
+    mx::array in = mel_full;
     if (keep > 0) {
       const int have = mel_hist.shape(1);
       mx::array tail_m = mx::slice(mel_hist, {0, have - keep, 0}, {1, have, 80});
-      in = mx::concatenate({tail_m, mel}, 1);
+      in = mx::concatenate({tail_m, mel_full}, 1);
     }
     int want = 0;
     {
       mx::array cat = (keep > 0)
-                          ? in
-                          : mx::concatenate({mel_hist, mel}, 1);
+                          ? mx::slice(in, {0, 0, 0}, {1, emitted_in, 80})
+                          : mx::concatenate({mel_hist, mel_emit}, 1);
       const int total = cat.shape(1);
       want = std::min(total, ctx + 1);
       mel_hist = mx::slice(cat, {0, total - want, 0}, {1, total, 80});
     }
     mel_frames += new_frames;
 
-    // Build source noise: reuse saved noise for the `keep` context frames so
-    // the overlap frame has identical harmonic phase AND noise across chunks!
+    // Build source noise: reuse saved noise for the `keep` context frames, and
+    // save the last `want * 480` samples of the EMITTED region (before look_frames)!
     const int L = frames_in * kSamplesPerFrame;
+    const int L_emitted = emitted_in * kSamplesPerFrame;
     const int keep_samples = std::min(keep * kSamplesPerFrame, noise_hist_samples);
     std::vector<float> noise(size_t(kHarm) * L);
     for (int h = 0; h < kHarm; ++h) {
@@ -257,17 +264,16 @@ struct S3Decoder::Impl {
       }
       for (int i = keep_samples; i < L; ++i) dst[i] = rng.normal();
     }
-    // Save the last `want * 480` samples of noise for the next chunk
     const int save_samples = want * kSamplesPerFrame;
     noise_hist.resize(size_t(kHarm) * save_samples);
     for (int h = 0; h < kHarm; ++h) {
       std::memcpy(noise_hist.data() + size_t(h) * save_samples,
-                  noise.data() + size_t(h) * L + (L - save_samples),
+                  noise.data() + size_t(h) * L + (L_emitted - save_samples),
                   size_t(save_samples) * sizeof(float));
     }
     noise_hist_samples = save_samples;
 
-    const int phase_save_frame = frames_in - want;
+    const int phase_save_frame = emitted_in - want;
     auto t2 = clk::now();
     std::vector<float> wav = hift->decode_array(in, frames_in, phase_rand, noise,
                                                false, &phase_acc, phase_save_frame);
@@ -275,7 +281,12 @@ struct S3Decoder::Impl {
 
     hist_tokens.insert(hist_tokens.end(), emit_toks.begin(), emit_toks.end());
 
-    const size_t drop = size_t(keep - overlap_frames) * kSamplesPerFrame;
+    // Trim right-lookahead samples (which provided right context to HiFT's conv receptive field)
+    const size_t emitted_samples = size_t(emitted_in) * kSamplesPerFrame;
+    if (wav.size() > emitted_samples) wav.resize(emitted_samples);
+
+    const size_t drop = size_t(keep - overlap_frames) * kSamplesPerFrame +
+                        (overlap_frames ? (kSamplesPerFrame - size_t(F)) : 0);
     if (wav.size() <= drop) throw std::runtime_error("shift vocoder output too short");
     std::vector<float> body(wav.begin() + std::ptrdiff_t(drop), wav.end());
 
