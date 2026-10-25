@@ -816,9 +816,9 @@ kernel void k_sample_prep(device const SampleU& u [[buffer(0)]],
   if (tid < nwin) {
     uint slot = (rp + kRingMask + 1u - nwin + tid) & kRingMask;
     uint t = state[kStateRing + slot];
-    // Exempt speech_end, stop, and the S3 pause/breath token (audio_lo + 4299 = 155974),
-    // and deduplicate so each unique token in the window is penalized at most once!
-    if (t != u.exempt0 && t != u.exempt1 && t != (u.audio_lo + 4299u)) {
+    // Exempt only speech_end and stop (matching reference Kitten-TTS 2),
+    // and deduplicate so each unique token in the window is penalized once!
+    if (t != u.exempt0 && t != u.exempt1) {
       bool dup = false;
       for (uint k = 0; k < tid; ++k) {
         uint s2 = (rp + kRingMask + 1u - nwin + k) & kRingMask;
