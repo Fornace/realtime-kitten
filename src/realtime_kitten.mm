@@ -104,7 +104,7 @@ extern "C" rtk_engine_t* rtk_engine_create(const rtk_config_t* cfg, char* err_bu
     }
     {
       eng->s3->reset();
-      eng->s3->push(std::vector<int>(8, 0));
+      eng->s3->push(std::vector<int>(12, 0));
       eng->s3->push(std::vector<int>(12, 0));
       eng->s3->finish();
       eng->s3->reset();
@@ -270,7 +270,7 @@ extern "C" bool rtk_synthesize_stream(rtk_engine_t* eng, const char* text_utf8,
     // with 100% continuous HiFT harmonic phase and overlap crossfade!
     int step_idx = 0;
     while (!ended && generated < max_tokens) {
-      const int target_n = (step_idx == 0) ? 8 : 12;
+      const int target_n = 12;
       step_idx++;
       const int step_n = std::min(target_n, max_tokens - generated);
       const double t_lm = now_ms();
