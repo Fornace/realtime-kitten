@@ -436,9 +436,7 @@ extern "C" rtk_engine_t* rtk_engine_create(const rtk_config_t* cfg, char* err_bu
     }
     {
       eng->s3->reset();
-      eng->s3->push(std::vector<int>(16, 0));
-      eng->s3->push(std::vector<int>(12, 0));
-      eng->s3->finish();
+      eng->s3->push(std::vector<int>(48, 0));
       eng->s3->reset();
     }
     return eng;
@@ -469,9 +467,9 @@ extern "C" bool rtk_set_voice(rtk_engine_t* eng, const char* voice_name, char* e
 
     if (!eng->s3) {
       vocoder::S3Options s3_opts;
-      s3_opts.prompt_tokens = 50;
-      s3_opts.context_frames = 6;
-      s3_opts.crossfade_samples = 240;
+      s3_opts.prompt_tokens = 100;
+      s3_opts.context_frames = 0;
+      s3_opts.crossfade_samples = 0;
       s3_opts.quant_acts = false;
       s3_opts.dtype = "f16";
       eng->s3.reset(vocoder::S3Decoder::load(
@@ -572,70 +570,57 @@ extern "C" bool rtk_synthesize_stream_ex(rtk_engine_t* eng, const char* text_utf
     }
     eng->prefilled_ready = false;
 
-    if (!s3_cont) {
-      eng->s3->reset();
-    }
+    eng->s3->reset();
     const int max_tokens = chunk_token_budget(txt.size());
 
     int generated = 0;
-    int32_t chunk_idx = 0;
     bool ended = false;
+    bool aborted = false;
+    std::vector<int> all_s3_toks;
+    all_s3_toks.reserve(size_t(max_tokens));
 
-    // Stream in 12-token chunks (T_tok = 32 fixed bucket in Flow, frames_in <= 29 in HiFT)
-    // so every chunk stays inside the fast pre-compiled fused Metal kernels (~18ms/chunk)
-    // with 100% continuous HiFT harmonic phase and overlap crossfade!
+    // Match kittenml/kittentts2/model.py:_generate_tokens + codec.decode:
+    // Generate the complete utterance's codec tokens first, then decode the entire
+    // utterance in a single Flow + HiFT pass so the bidirectional 10-layer Conformer,
+    // 12-stage MeanFlow UNet, and HiFT F0 predictor see the full prosodic contour.
     int step_idx = 0;
     while (!ended && generated < max_tokens) {
-      const int target_n = (step_idx == 0) ? 16 : 12;
-      step_idx++;
-      const int step_n = std::min(target_n, max_tokens - generated);
+      const int step_n = std::min(24, max_tokens - generated);
       const double t_lm = now_ms();
       std::vector<int32_t> raw = eng->lm.generate(step_n);
       double lm_dt = now_ms() - t_lm;
-      if (step_idx == 1) m.first_token_lm_ms = lm_dt;
+      if (step_idx == 0) m.first_token_lm_ms = lm_dt;
+      step_idx++;
       m.total_lm_ms += lm_dt;
 
-      std::vector<int> s3_toks;
-      s3_toks.reserve(raw.size());
       for (int32_t id : raw) {
         if (id == kitten::kSpeechEnd || id == kitten::kStop) {
           ended = true;
           break;
         }
-        // Every generated codec token reaches the vocoder, exactly as
-        // `model.py:_generate_tokens` passes `[t - low for t in generated if
-        // low <= t < high]`. Dropping repeated tokens or runs of the silence token
-        // here removes held phonemes and laughter that the sampler already placed.
         if (id >= kitten::kAudioBase && id < kitten::kAudioBase + kitten::kAudioCount) {
-          s3_toks.push_back(int(id - kitten::kAudioBase));
+          all_s3_toks.push_back(int(id - kitten::kAudioBase));
         }
       }
       generated += int(raw.size());
       if (int(raw.size()) < step_n) ended = true;
 
-      const double t_s3 = now_ms();
-      std::vector<float> pcm;
-      if (!s3_toks.empty()) {
-        pcm = eng->s3->push(s3_toks);
-      }
-      if ((ended || generated >= max_tokens) && s3_flush) {
-        std::vector<float> tail = eng->s3->finish();
-        pcm.insert(pcm.end(), tail.begin(), tail.end());
-      }
-      double s3_dt = now_ms() - t_s3;
-      if (pcm.empty()) {
-        if (cb && !cb(nullptr, 0, chunk_idx, user_data)) break;
-        continue;
-      }
-      if (chunk_idx == 0) {
-        m.first_chunk_s3_ms = s3_dt;
-        m.first_pcm_ms = now_ms() - t_start;
-      }
-      m.total_s3_ms += s3_dt;
-      m.total_samples_24k += pcm.size();
-
-      if (cb && !cb(pcm.data(), pcm.size(), chunk_idx++, user_data)) {
+      if (!ended && cb && !cb(nullptr, 0, 0, user_data)) {
+        aborted = true;
         break;
+      }
+    }
+
+    if (!aborted && !all_s3_toks.empty()) {
+      const double t_s3 = now_ms();
+      std::vector<float> pcm = eng->s3->push(all_s3_toks);
+      double s3_dt = now_ms() - t_s3;
+      m.first_chunk_s3_ms = s3_dt;
+      m.total_s3_ms = s3_dt;
+      m.first_pcm_ms = now_ms() - t_start;
+      m.total_samples_24k = pcm.size();
+      if (!pcm.empty() && cb) {
+        cb(pcm.data(), pcm.size(), 0, user_data);
       }
     }
 

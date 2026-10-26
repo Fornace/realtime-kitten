@@ -337,8 +337,7 @@ struct HiFT::Impl {
     static const int kDil[3] = {1, 3, 5};
     // 50000 is the measured optimum: on the whole vocoder, 2 mel frames
     // 4.68 -> 2.38 ms, 20 frames 6.27 -> 5.98 ms, 36 frames 8.10 -> 8.11 ms.
-    const long span = long(x.shape(1)) * long(channels);
-    const bool fused = span <= 50000;
+    const bool fused = false;
     array h = x;
     for (int k = 0; k < 3; ++k) {
       int kk = c[2 * k].w.shape(1);
@@ -534,13 +533,7 @@ struct HiFT::Impl {
       }
     std::vector<float> wav;
     istft_16(re, im, T, wav);
-    // Smooth soft-knee limiter with 0.82 headroom gain to prevent hard-clipping crackle on loud vowels
-    for (auto& v : wav) {
-      float x = v * 0.82f;
-      if (x > 0.80f) x = 0.80f + 0.19f * std::tanh((x - 0.80f) / 0.19f);
-      else if (x < -0.80f) x = -0.80f + 0.19f * std::tanh((x + 0.80f) / 0.19f);
-      v = x;
-    }
+    for (auto& v : wav) v = std::fmin(0.99f, std::fmax(-0.99f, v));
     if (apply_fade) {
       int k = std::min(int(trim_fade_v.size()), int(wav.size()));
       for (int i = 0; i < k; ++i) wav[size_t(i)] *= trim_fade_v[size_t(i)];

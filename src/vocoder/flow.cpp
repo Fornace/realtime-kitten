@@ -583,15 +583,15 @@ array fused_enc_attn(const array& qkv, const array& pos, const array& uv, int he
 // A valid (unpadded) convolution of length T-span is NOT covered. With the
 // BitNet activation quantisers on there is nothing to fold, so the generic path
 // stays.
-bool can_fuse_conv(const Conv& c, int pad, mx::Dtype dt) {
-  if (dt != mx::float16) return false;
+bool can_fuse_conv(const Conv& c, int pad, mx::Dtype dt, int T) {
+  if (dt != mx::float16 || nofuse() || T > 32) return false;
   const int span = (c.k - 1) * c.dil;
   return pad == span || 2 * pad == span;
 }
 
 array conv_causal(const array& x, const Conv& c, bool quant) {
   int pad = (c.k - 1) * c.dil;
-  if (!quant && can_fuse_conv(c, pad, x.dtype()))
+  if (!quant && can_fuse_conv(c, pad, x.dtype(), x.shape(1)))
     return conv_fused(x, c.w, c.b, c.b, c.b, pad, c.dil, nullptr, false);
   array in = act(x, quant);
   if (pad > 0) {
@@ -603,7 +603,7 @@ array conv_causal(const array& x, const Conv& c, bool quant) {
 
 // plain conv1d (symmetric or no padding), quantised like BitConv1d.
 array conv_plain(const array& x, const Conv& c, int pad, bool quant) {
-  if (!quant && can_fuse_conv(c, pad, x.dtype()))
+  if (!quant && can_fuse_conv(c, pad, x.dtype(), x.shape(1)))
     return conv_fused(x, c.w, c.b, c.b, c.b, pad, c.dil, nullptr, false);
   return mx::add(mx::conv1d(act(x, quant), c.w, 1, pad, c.dil, 1), c.b);
 }
@@ -995,7 +995,7 @@ struct FlowImpl {
                   int dk) {
     EncLayer& L = layers[size_t(layer_i)];
     const int T = x.shape(1), C = x.shape(2);
-    if (!quant && x.dtype() == mx::float16 && !nofuse()) {
+    if (!quant && x.dtype() == mx::float16 && !nofuse() && T <= 32) {
       array x2 = mx::reshape(x, {T, C});
       array qkv = fused_gemm(x2, &L.n1w, &L.n1b, L.qkv, nullptr, kActNone,
                              kEpsConformer);  // [T, 3C]
@@ -1050,7 +1050,7 @@ struct FlowImpl {
     const int aw = heads * dk;  // attention width, not the model width
     // The fused kernel does float32/float16 accumulation; with the BitNet
     // activation quantisers on there is nothing to fold, so keep MLX's ops.
-    const bool fuse = !quant && x.dtype() == mx::float16 && !nofuse();
+    const bool fuse = !quant && x.dtype() == mx::float16 && !nofuse() && T <= 32;
     array qkv = [&] {
       if (fuse) {
         array x2d = mx::reshape(x, {T, C});
@@ -1118,7 +1118,7 @@ struct FlowImpl {
   // The plain-op path below is the reference it is checked against
   // (FLOW_NOFUSE=1).
   array resnet(const array& x, const Resnet& R) {
-    if (!quant && x.dtype() == mx::float16 && !nofuse()) {
+    if (!quant && x.dtype() == mx::float16 && !nofuse() && x.shape(1) <= 32) {
       if (mlx_conv()) {
         array h = norm_mish(conv_causal_mx(x, R.c1), R.c1.b, R.n1w, R.n1b, &R.shift,
                             kEpsEstimator);
@@ -1165,7 +1165,7 @@ struct FlowImpl {
     x = conv_causal(x, updn, quant);
     prof.begin("est tail");
     // mish(ln(conv_causal(x, fb))): one dispatch when the fused path is on
-    x = (quant || x.dtype() != mx::float16 || nofuse())
+    x = (quant || x.dtype() != mx::float16 || nofuse() || x.shape(1) > 32)
             ? mish(ln(conv_causal(x, fb, quant), fb_w, fb_b, kEpsEstimator))
             : conv_ln_mish(x, fb_t, fb.b, fb_w, fb_b, nullptr, kEpsEstimator);
     x = conv_plain(x, fp, 0, false);  // 1x1 conv, never quantised
