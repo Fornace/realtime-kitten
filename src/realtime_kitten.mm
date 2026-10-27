@@ -227,28 +227,29 @@ std::string normalize_kitten_text(const std::string& raw_in, bool* out_expr) {
         continue;
       }
     } else if (c == '(') {
-      if (raw.compare(i, 3, "(((") == 0) {
-        // Accept both well-formed ))) and LLM 2-paren slip )) as emphasis close
-        const size_t close2 = raw.find("))", i + 3);
-        if (close2 != std::string::npos && close2 > i + 3 && close2 - (i + 3) <= 80 &&
-            raw.find_first_of("()\n", i + 3) >= close2) {
+      if (raw.compare(i, 2, "((") == 0) {
+        size_t open_parens = i;
+        while (open_parens < raw.size() && raw[open_parens] == '(') ++open_parens;
+        const size_t content_start = open_parens;
+        const size_t close2 = raw.find("))", content_start);
+        if (close2 != std::string::npos && close2 > content_start && close2 - content_start <= 80 &&
+            raw.find_first_of("()\n", content_start) >= close2) {
           size_t end_parens = close2 + 2;
           while (end_parens < raw.size() && raw[end_parens] == ')') ++end_parens;
-          std::string word = raw.substr(i + 3, close2 - (i + 3));
+          std::string word = raw.substr(content_start, close2 - content_start);
           size_t span_start = out.size();
           out += "(((" + word + ")))";
           protected_spans.push_back({span_start, out.size()});
           i = end_parens;
           continue;
         }
-      } else {
-        const size_t close = raw.find(')', i + 1);
-        if (close != std::string::npos && close - i <= 400 &&
-            raw.find('(', i + 1) >= close) {
-          out += ", " + trim(raw.substr(i + 1, close - i - 1)) + ",";
-          i = close + 1;
-          continue;
-        }
+      }
+      const size_t close = raw.find(')', i + 1);
+      if (close != std::string::npos && close - i <= 400 &&
+          raw.find('(', i + 1) >= close) {
+        out += ", " + trim(raw.substr(i + 1, close - i - 1)) + ",";
+        i = close + 1;
+        continue;
       }
     }
     out.push_back(c);
@@ -282,6 +283,13 @@ std::string normalize_kitten_text(const std::string& raw_in, bool* out_expr) {
       if (cl != std::string::npos && is_vocal_event_tag(ascii_lower(out.substr(i + 1, cl - i - 1)))) {
         protected_spans.push_back({i, cl + 1});
         i = cl;
+      }
+    } else if (out.compare(i, 3, "(((") == 0) {
+      // Protect (((...))) opening delimiters without skipping the word inside so the first word still capitalizes cleanly
+      protected_spans.push_back({i, i + 3});
+      size_t cl = out.find(")))", i + 3);
+      if (cl != std::string::npos) {
+        protected_spans.push_back({cl, cl + 3});
       }
     }
   }
@@ -319,16 +327,11 @@ std::string normalize_kitten_text(const std::string& raw_in, bool* out_expr) {
   return out;
 }
 
-// `model.py:_chunk_budget` for the segment the engine is handed. Text at or under
-// text.py's CHUNK_CHARS is one segment and gets the published generate() budget; a
-// longer one is sized from its own length (20 chars/s of speech, 25 tokens/s).
+// Proportional token budget (`model.py:_chunk_budget`): ~2.25 audio tokens per character
+// plus 48 tokens of headroom for laughter/pauses, bounded to [120, 800].
 int chunk_token_budget(size_t chars) {
-  constexpr int kMaxNewTokens = 1000;
-  constexpr size_t kChunkChars = 380;
-  constexpr int kMinChunkBudget = 200;
-  if (chars <= kChunkChars) return kMaxNewTokens;
-  const int expected = int(double(chars) / 20.0 * 25.0 * 1.8);
-  return std::max(kMinChunkBudget, std::min(kMaxNewTokens, expected));
+  int est = int(std::ceil(double(chars) * 2.25)) + 48;
+  return std::max(120, std::min(800, est));
 }
 
 // config.json: decode_presets, default_preset, generation.emotion_control. The
@@ -414,15 +417,15 @@ extern "C" rtk_engine_t* rtk_engine_create(const rtk_config_t* cfg, char* err_bu
   eng->assets_dir = c.assets_dir ? c.assets_dir : "/Users/ffrappo/works/repos/realtime-kitten/models";
   eng->metallib_path = c.metallib_path ? c.metallib_path : "/Users/ffrappo/works/repos/realtime-kitten/build/kitten_lm.metallib";
   eng->voices_json = eng->model_dir + "/cpp/student_w4/voices.json";
-  eng->flow_bin = eng->assets_dir + "/flow_f16.bin";
-  eng->flow_manifest = eng->assets_dir + "/flow_f16.manifest";
-  eng->hift_bin = eng->assets_dir + "/hift_f16.bin";
-  eng->hift_manifest = eng->assets_dir + "/hift_f16.manifest";
+  eng->flow_bin = eng->assets_dir + "/flow.bin";
+  eng->flow_manifest = eng->assets_dir + "/flow.manifest";
+  eng->hift_bin = eng->assets_dir + "/hift_f32.bin";
+  eng->hift_manifest = eng->assets_dir + "/hift_f32.manifest";
 
   try {
     kitten::TernaryLM::Options lm_opts;
     lm_opts.metallib = eng->metallib_path;
-    lm_opts.exact_prefill = false;
+    lm_opts.exact_prefill = true;
     lm_opts.verbose = false;
     eng->lm.load(eng->model_dir + "/lm/model-ternary.safetensors", lm_opts);
     eng->lm.load_tokenizer(eng->model_dir + "/lm/tokenizer.json");
@@ -436,7 +439,8 @@ extern "C" rtk_engine_t* rtk_engine_create(const rtk_config_t* cfg, char* err_bu
     }
     {
       eng->s3->reset();
-      eng->s3->push(std::vector<int>(48, 0));
+      eng->s3->push(std::vector<int>(56, 0));
+      eng->s3->finish();
       eng->s3->reset();
     }
     return eng;
@@ -468,10 +472,10 @@ extern "C" bool rtk_set_voice(rtk_engine_t* eng, const char* voice_name, char* e
     if (!eng->s3) {
       vocoder::S3Options s3_opts;
       s3_opts.prompt_tokens = 100;
-      s3_opts.context_frames = 0;
-      s3_opts.crossfade_samples = 0;
-      s3_opts.quant_acts = false;
-      s3_opts.dtype = "f16";
+      s3_opts.context_frames = 6;
+      s3_opts.crossfade_samples = 240;
+      s3_opts.quant_acts = true;
+      s3_opts.dtype = "f32";
       eng->s3.reset(vocoder::S3Decoder::load(
           eng->flow_bin, eng->flow_manifest,
           eng->hift_bin, eng->hift_manifest,
@@ -488,11 +492,10 @@ extern "C" bool rtk_set_voice(rtk_engine_t* eng, const char* voice_name, char* e
   }
 }
 
-// The checkpoint's own preset values, never a locally invented pair: text.py models
-// expressive delivery on the `expressive` decode preset (0.9 / 0.9 / 50) and plain
-// delivery on the checkpoint's declared default preset.
-static DecodePreset preset_for(const rtk_engine& eng, bool expressive) {
-  auto it = eng.engine_config.presets.find(expressive ? "expressive" : eng.engine_config.default_preset);
+// Match model.py:_resolve_preset: default to `default_preset` ("stable": 0.8 / 0.8 / 50);
+// expression tags gate `{emo: 1}` conditioning (`eng->emo_tokens`), not a looser temperature.
+static DecodePreset preset_for(const rtk_engine& eng, bool /*expressive*/) {
+  auto it = eng.engine_config.presets.find(eng.engine_config.default_preset);
   if (it != eng.engine_config.presets.end()) return it->second;
   it = eng.engine_config.presets.find("stable");
   return it != eng.engine_config.presets.end() ? it->second : DecodePreset{};
@@ -570,22 +573,20 @@ extern "C" bool rtk_synthesize_stream_ex(rtk_engine_t* eng, const char* text_utf
     }
     eng->prefilled_ready = false;
 
-    eng->s3->reset();
+    if (!s3_cont) {
+      eng->s3->reset();
+    }
     const int max_tokens = chunk_token_budget(txt.size());
 
     int generated = 0;
+    int32_t chunk_idx = 0;
     bool ended = false;
-    bool aborted = false;
-    std::vector<int> all_s3_toks;
-    all_s3_toks.reserve(size_t(max_tokens));
 
-    // Match kittenml/kittentts2/model.py:_generate_tokens + codec.decode:
-    // Generate the complete utterance's codec tokens first, then decode the entire
-    // utterance in a single Flow + HiFT pass so the bidirectional 10-layer Conformer,
-    // 12-stage MeanFlow UNet, and HiFT F0 predictor see the full prosodic contour.
+    // Stream in 48/64-token prosodic clauses (with 8-token right lookahead and 64-token
+    // Conformer/UNet left context), emitting the first 1.92 s of audio after 56 LM tokens (~320 ms).
     int step_idx = 0;
     while (!ended && generated < max_tokens) {
-      const int step_n = std::min(24, max_tokens - generated);
+      const int step_n = std::min(28, max_tokens - generated);
       const double t_lm = now_ms();
       std::vector<int32_t> raw = eng->lm.generate(step_n);
       double lm_dt = now_ms() - t_lm;
@@ -593,34 +594,43 @@ extern "C" bool rtk_synthesize_stream_ex(rtk_engine_t* eng, const char* text_utf
       step_idx++;
       m.total_lm_ms += lm_dt;
 
+      std::vector<int> s3_toks;
+      s3_toks.reserve(raw.size());
       for (int32_t id : raw) {
         if (id == kitten::kSpeechEnd || id == kitten::kStop) {
           ended = true;
           break;
         }
         if (id >= kitten::kAudioBase && id < kitten::kAudioBase + kitten::kAudioCount) {
-          all_s3_toks.push_back(int(id - kitten::kAudioBase));
+          s3_toks.push_back(int(id - kitten::kAudioBase));
         }
       }
       generated += int(raw.size());
       if (int(raw.size()) < step_n) ended = true;
 
-      if (!ended && cb && !cb(nullptr, 0, 0, user_data)) {
-        aborted = true;
-        break;
-      }
-    }
-
-    if (!aborted && !all_s3_toks.empty()) {
       const double t_s3 = now_ms();
-      std::vector<float> pcm = eng->s3->push(all_s3_toks);
+      std::vector<float> pcm;
+      if (!s3_toks.empty()) {
+        pcm = eng->s3->push(s3_toks);
+      }
+      if ((ended || generated >= max_tokens) && s3_flush) {
+        std::vector<float> tail = eng->s3->finish();
+        pcm.insert(pcm.end(), tail.begin(), tail.end());
+      }
       double s3_dt = now_ms() - t_s3;
-      m.first_chunk_s3_ms = s3_dt;
-      m.total_s3_ms = s3_dt;
-      m.first_pcm_ms = now_ms() - t_start;
-      m.total_samples_24k = pcm.size();
-      if (!pcm.empty() && cb) {
-        cb(pcm.data(), pcm.size(), 0, user_data);
+      if (pcm.empty()) {
+        if (cb && !cb(nullptr, 0, chunk_idx, user_data)) break;
+        continue;
+      }
+      if (chunk_idx == 0) {
+        m.first_chunk_s3_ms = s3_dt;
+        m.first_pcm_ms = now_ms() - t_start;
+      }
+      m.total_s3_ms += s3_dt;
+      m.total_samples_24k += pcm.size();
+
+      if (cb && !cb(pcm.data(), pcm.size(), chunk_idx++, user_data)) {
+        break;
       }
     }
 
