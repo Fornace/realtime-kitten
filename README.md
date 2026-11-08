@@ -1,5 +1,7 @@
 # realtime-kitten
 
+> **Retired 2026-11-08.** Owner decision: Pocket is the one TTS (better multilanguage, already native in `fornace-talks`, reference `~/Models/fornace-pocket-current`). Nothing links this engine; the Kitten-TTS 2 weights (`~/Models/kitten-tts-2`, `kitten-tts-2-current`) were removed from this Mac. The repository stays as source and measurement history; running it again needs the upstream Kitten-TTS 2 download (Hugging Face revision `c93cb7c271baa51d9ae8204d5277988906f235a2`) and this repository's export scripts.
+
 Native C++20 / Metal 4.1 streaming speech synthesis engine for **Kitten-TTS 2** on Apple Silicon, delivering **single-digit millisecond (`7.87 - 8.44 ms`) Time-To-First-Audio (TTFA)** across 16 languages (including Italian, English, French, German, and Spanish) with 115 built-in voices and native expression controls (`[joyful]`, `[excited]`, `<laugh>`, `<sigh>`, `(((emphasis)))`).
 
 ## Architecture
